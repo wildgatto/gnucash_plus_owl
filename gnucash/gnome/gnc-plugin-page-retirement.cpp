@@ -531,7 +531,7 @@ format_bucket_accounts_tooltip(GncPluginPageRetirementPrivate* priv,
     }
 }
 
-static gboolean
+static gboolean G_GNUC_UNUSED
 on_sched_query_tooltip(GtkWidget* widget, gint x, gint y, gboolean keyboard_tip,
                        GtkTooltip* tooltip, gpointer user_data)
 {
@@ -4160,8 +4160,9 @@ gnc_plugin_page_retirement_create_widget(GncPluginPage* plugin_page)
         G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
         G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING);
     GtkWidget* sched_tv = gtk_tree_view_new_with_model(GTK_TREE_MODEL(priv->sched_store));
-    gtk_widget_set_has_tooltip(sched_tv, TRUE);
-    g_signal_connect(sched_tv, "query-tooltip", G_CALLBACK(on_sched_query_tooltip), priv);
+    gtk_widget_set_has_tooltip(sched_tv, FALSE);
+    // Tooltip disabled per user request; removed signal connection.
+
     const char* sched_titles[] = {
         "Year", "Age", "Spouse Age", "Total", "Taxable", "401k/IRA", "Roth",
         "HSA", "SS+Pens", "RMD", "Roth Conv", "Tax", "Net Spend",
