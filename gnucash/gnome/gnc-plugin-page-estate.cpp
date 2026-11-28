@@ -3118,6 +3118,148 @@ static GncPluginPage* gnc_plugin_page_estate_recreate_page(GtkWidget* window, GK
 G_DEFINE_TYPE_WITH_PRIVATE(GncPluginPageEstate, gnc_plugin_page_estate, GNC_TYPE_PLUGIN_PAGE)
 
 static void
+show_estate_help_dialog(GtkWindow* parent)
+{
+    GtkWidget* dlg = gtk_dialog_new_with_buttons(
+        _("Estate Planning & Continuity Tracker — Help"), parent,
+        static_cast<GtkDialogFlags>(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT),
+        _("_Close"), GTK_RESPONSE_CLOSE, nullptr);
+    gtk_window_set_default_size(GTK_WINDOW(dlg), 820, 600);
+
+    GtkWidget* content = gtk_dialog_get_content_area(GTK_DIALOG(dlg));
+    GtkWidget* nb = gtk_notebook_new();
+    gtk_container_set_border_width(GTK_CONTAINER(nb), 8);
+    gtk_box_pack_start(GTK_BOX(content), nb, TRUE, TRUE, 0);
+
+    auto add_help_tab = [&](const char* tab_title, const char* body_text) {
+        GtkWidget* tv = gtk_text_view_new();
+        gtk_text_view_set_editable(GTK_TEXT_VIEW(tv), FALSE);
+        gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(tv), FALSE);
+        gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(tv), GTK_WRAP_WORD_CHAR);
+        gtk_text_view_set_left_margin(GTK_TEXT_VIEW(tv), 12);
+        gtk_text_view_set_right_margin(GTK_TEXT_VIEW(tv), 12);
+        gtk_text_view_set_top_margin(GTK_TEXT_VIEW(tv), 10);
+        gtk_text_view_set_bottom_margin(GTK_TEXT_VIEW(tv), 10);
+
+        GtkTextBuffer* buf = gtk_text_buffer_new(nullptr);
+        gtk_text_buffer_set_text(buf, body_text, -1);
+        gtk_text_view_set_buffer(GTK_TEXT_VIEW(tv), buf);
+        g_object_unref(buf);
+
+        GtkWidget* scroll = gtk_scrolled_window_new(nullptr, nullptr);
+        gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+                                       GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+        gtk_container_add(GTK_CONTAINER(scroll), tv);
+        gtk_notebook_append_page(GTK_NOTEBOOK(nb), scroll, gtk_label_new(tab_title));
+    };
+
+    add_help_tab(_("Overview & Templates"),
+        "ESTATE PLANNING & CONTINUITY TRACKER — GUIDE\n"
+        "============================================================\n\n"
+        "Note: This tool organizes your estate continuity checklist, beneficiary\n"
+        "audits, and emergency records. Always confirm legal instruments with a\n"
+        "licensed estate planning attorney in your state.\n\n"
+        "1. OVERVIEW & TRIGGERS TAB\n"
+        "   • Household & Audit Metadata: Record who the plan covers, scenarios,\n"
+        "     heirs/contingent split, safe/binder location, attorney, and audit dates.\n"
+        "   • 50-State + DC Selector: Pick your state of domicile to display\n"
+        "     state-specific guidance (state estate/inheritance tax, community\n"
+        "     property, or Florida Homestead / TBE / Lady Bird Deed / POA rules).\n"
+        "   • Readiness Progress Bars & Open Action Items: Tracks completion across\n"
+        "     Legal Docs, Beneficiary Audits, Tax Continuity, and ICE & Digital.\n\n"
+        "2. AUTOMATIC SAVING, TEMPLATES & EXPORTS\n"
+        "   • Auto-Save: Every checkbox toggle, edit, and tab close automatically\n"
+        "     saves to ~/.local/share/gnucash/estate-plan.conf and the book state.\n"
+        "   • Audit Complete (Today): Stamps today's ISO date on Last Audit Date\n"
+        "     and all verified beneficiary rows.\n"
+        "   • Load Template...: Switch between the Florida Estate & Continuity\n"
+        "     template or a state-neutral Generic US template for your chosen state.\n"
+        "   • Export Binder Report (HTML): Generates a printable binder report\n"
+        "     for your physical fireproof safe (open in browser and press Ctrl+P).\n"
+        "   • Export Checklist (Markdown): Exports your checklist with [x]/[ ] status.\n"
+        "   • Press F1 anytime while on this page to open this Help window.\n");
+
+    add_help_tab(_("Legal Docs & Beneficiary Audit"),
+        "LEGAL DOCUMENTS & ACCOUNT BENEFICIARY AUDIT\n"
+        "============================================================\n\n"
+        "1. LEGAL DOCUMENTS TAB\n"
+        "   • Track core instruments (Will + Self-Proving Affidavit, Revocable Trust\n"
+        "     or Lady Bird / TOD Deed, Durable Financial POA, Health Care Surrogate\n"
+        "     & HIPAA Release, Living Will) or add custom items.\n"
+        "   • Per-Spouse Tracking: Record separate Spouse 1 and Spouse 2 execution\n"
+        "     statuses and dates so nothing is marked done prematurely.\n"
+        "   • Document Link: Use Browse... and Open to attach/view scanned PDFs.\n"
+        "   • Click any column header to sort.\n\n"
+        "2. BENEFICIARY AUDIT TAB\n"
+        "   • Audit primary & contingent (per stirpes) beneficiaries, JTWROS/TBE/TOD/POD\n"
+        "     titling, and mandatory re-check triggers (e.g. IRA rollovers).\n"
+        "   • GnuCash Account Link: Bind each row to either a leaf account or a\n"
+        "     parent roll-up account. Selecting an account immediately updates\n"
+        "     Approx. Value from your live GnuCash book.\n"
+        "   • Sync Linked GnuCash Values: Refreshes all linked rows at once.\n"
+        "   • Unlinked Account Banner: Flags positive-balance GnuCash asset or\n"
+        "     investment accounts not yet covered by a beneficiary row.\n"
+        "   • Stale-Audit Highlighting: Rows are colored green (verified <12 mo),\n"
+        "     amber (stale >12 months), or rust (unverified).\n");
+
+    add_help_tab(_("Tax, ICE & Contacts"),
+        "TAX CONTINUITY, ICE DIRECTORY & CONTACTS\n"
+        "============================================================\n\n"
+        "3. TAX CONTINUITY TAB\n"
+        "   • Tracks tax-continuity rules: avoiding the HSA non-spouse tax trap,\n"
+        "     planning Roth conversions for the SECURE Act 10-year rule, confirming\n"
+        "     per stirpes designations, and filing a Survivor SS Playbook.\n\n"
+        "4. ICE CHECKLIST & 5. ICE DIRECTORY TABS\n"
+        "   • Structured directory for financial institutions, insurance policies,\n"
+        "     property tax parcel IDs, password manager / hardware 2FA keys, and\n"
+        "     email/domain continuity.\n"
+        "   • Security: Never store raw passwords here—reference your safe or vault.\n\n"
+        "6. CONTACTS & FIDUCIARIES TAB\n"
+        "   • Roster for Personal Representative (Executor), Backup Executor,\n"
+        "     Financial POA Agents, Health Care Surrogates, Attorney, CPA, and\n"
+        "     Insurance Agent (included in the printable HTML Binder Report).\n");
+
+    add_help_tab(_("Heir 10-Yr Tax & Ask Estate AI"),
+        "HEIR 10-YEAR TAX ESTIMATOR & ASK ESTATE AI\n"
+        "============================================================\n\n"
+        "7. HEIR 10-YR TAX TAB (SECURE ACT)\n"
+        "   • Models the 10-year inherited Traditional IRA vs. Roth distribution\n"
+        "     schedule (Even 10-Year Spread vs. Year-10 Lump Sum) and per-heir\n"
+        "     after-tax inheritance.\n"
+        "   • Pull IRA/401k/Roth from GnuCash Book: Sums current book retirement\n"
+        "     accounts.\n"
+        "   • Pull from Owl Retirement Planner: Imports projected ending\n"
+        "     Tax-Deferred, Roth, and Heir Tax Rate from your last Owl run.\n\n"
+        "8. ASK ESTATE AI TAB\n"
+        "   • Shares your saved AI settings (Ollama, Gemini, OpenAI-Compatible)\n"
+        "     from the Retirement Planner.\n"
+        "   • Privacy: Sends an anonymized readiness summary (excluding account\n"
+        "     numbers, safe locations, emails, and phone numbers).\n"
+        "   • Use quick buttons ('Audit Estate Gaps', 'State & Probate Risks',\n"
+        "     'Heir 10-Yr Tax') or ask custom questions.\n");
+
+    gtk_widget_show_all(dlg);
+    gtk_dialog_run(GTK_DIALOG(dlg));
+    gtk_widget_destroy(dlg);
+}
+
+static void
+on_estate_help_clicked(GtkButton*, gpointer user_data)
+{
+    auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
+    GtkWidget* top = priv->root_widget ? gtk_widget_get_toplevel(priv->root_widget) : nullptr;
+    show_estate_help_dialog(GTK_IS_WINDOW(top) ? GTK_WINDOW(top) : nullptr);
+}
+
+static void
+on_estate_f1_help(GncPluginPage* page)
+{
+    auto* priv = GNC_PLUGIN_PAGE_ESTATE_GET_PRIVATE(GNC_PLUGIN_PAGE_ESTATE(page));
+    GtkWidget* top = priv->root_widget ? gtk_widget_get_toplevel(priv->root_widget) : nullptr;
+    show_estate_help_dialog(GTK_IS_WINDOW(top) ? GTK_WINDOW(top) : nullptr);
+}
+
+static void
 gnc_plugin_page_estate_class_init(GncPluginPageEstateClass* klass)
 {
     GObjectClass* object_class = G_OBJECT_CLASS(klass);
@@ -3181,14 +3323,17 @@ gnc_plugin_page_estate_create_widget(GncPluginPage* plugin_page)
     GtkWidget* btn_html = gtk_button_new_with_label(_("Export Binder Report (HTML)"));
     GtkWidget* btn_md = gtk_button_new_with_label(_("Export Checklist (Markdown)"));
     GtkWidget* btn_reset = gtk_button_new_with_label(_("Load Template…"));
+    GtkWidget* btn_help = gtk_button_new_with_label(_("Help (F1)"));
     g_signal_connect(btn_audit, "clicked", G_CALLBACK(on_stamp_audit_clicked), priv);
     g_signal_connect(btn_html, "clicked", G_CALLBACK(on_export_html_clicked), priv);
     g_signal_connect(btn_md, "clicked", G_CALLBACK(on_export_md_clicked), priv);
     g_signal_connect(btn_reset, "clicked", G_CALLBACK(on_reset_defaults_clicked), priv);
+    g_signal_connect(btn_help, "clicked", G_CALLBACK(on_estate_help_clicked), priv);
 
     priv->lbl_status = GTK_LABEL(gtk_label_new(""));
     gtk_label_set_xalign(priv->lbl_status, 1.0f);
     gtk_box_pack_end(GTK_BOX(tbar), GTK_WIDGET(priv->lbl_status), TRUE, TRUE, 4);
+    gtk_box_pack_end(GTK_BOX(tbar), btn_help, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(tbar), btn_reset, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(tbar), btn_md, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(tbar), btn_html, FALSE, FALSE, 0);
@@ -3691,6 +3836,8 @@ gnc_plugin_page_estate_create_widget(GncPluginPage* plugin_page)
     gtk_notebook_append_page(GTK_NOTEBOOK(nb), wrap_in_scrolled(tab_ai), gtk_label_new(_("8. Ask Estate AI")));
 
     gtk_box_pack_start(GTK_BOX(root), nb, TRUE, TRUE, 0);
+    g_object_set_data(G_OBJECT(plugin_page), "gnc-page-help-fn",
+                      reinterpret_cast<gpointer>(on_estate_f1_help));
     gtk_widget_show_all(root);
 
     load_estate_state(priv);
