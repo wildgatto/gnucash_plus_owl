@@ -1617,7 +1617,15 @@ static void
 on_sec_browse_doc_clicked(GtkButton*, gpointer user_data)
 {
     auto* pair = static_cast<std::pair<GncPluginPageEstatePrivate*, int>*>(user_data);
-    browse_and_set_doc_path(pair->first->sec_tabs[pair->second].entry_doc);
+    auto* priv = pair->first;
+    int sec = pair->second;
+    auto& tab = priv->sec_tabs[sec];
+    browse_and_set_doc_path(tab.entry_doc);
+    if (tab.selected_idx >= 0 && tab.selected_idx < static_cast<gint>(priv->items.size()) && tab.entry_doc)
+    {
+        priv->items[tab.selected_idx].doc_path = gtk_entry_get_text(tab.entry_doc);
+        save_estate_state(priv, true);
+    }
 }
 
 static void
@@ -1809,6 +1817,11 @@ on_ben_browse_doc_clicked(GtkButton*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
     browse_and_set_doc_path(priv->entry_ben_doc);
+    if (priv->selected_ben_idx >= 0 && priv->selected_ben_idx < static_cast<gint>(priv->ben_rows.size()) && priv->entry_ben_doc)
+    {
+        priv->ben_rows[priv->selected_ben_idx].doc_path = gtk_entry_get_text(priv->entry_ben_doc);
+        save_estate_state(priv, true);
+    }
 }
 
 static void
