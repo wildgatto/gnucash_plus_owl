@@ -1,0 +1,17 @@
+# GnuCash F1 Help Documentation
+
+## General Help
+Pressing F1 opens this help documentation. It provides comprehensive information on all features, usage instructions, and troubleshooting tips for GnuCash.
+
+## Key Features
+* **Transaction Management:** Record income, expenses, and transfers easily.
+* **Account Tracking:** Monitor your assets, liabilities, and equity.
+* **Reporting:** Generate detailed financial reports (e.g., Profit and Loss, Balance Sheet).
+* **Data Import/Export:** Import data from various formats (QIF, CSV, MT940) and export reports.
+
+## Getting Started
+1. **Setup:** Configure your accounts and set up initial balances.
+2. **Data Entry:** Enter transactions as they occur.
+3. **Review:** Use the reporting tools to analyze your financial health.
+
+For more detailed information, consult the official GnuCash manual pages.
