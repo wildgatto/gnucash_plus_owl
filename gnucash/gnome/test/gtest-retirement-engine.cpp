@@ -669,6 +669,39 @@ TEST(RetirementEngine, AiSummaryRequestResponseAndWhatIfParser)
     EXPECT_NE(ol_req.find("\"model\":\"llama3.2\""), std::string::npos);
     EXPECT_NE(ol_req.find("\\nworld"), std::string::npos);
 
+    // --- AiConfig / thinking budget tests ---
+
+    // Default AiConfig for Gemini: no thinkingConfig key emitted (thinking_budget == -1)
+    AiConfig cfg_default;
+    cfg_default.max_tokens = 4096;
+    std::string gem_req_default = build_ai_request_json(AiProvider::Gemini, "gemini-2.5-flash", "sys", "hello", false, cfg_default);
+    EXPECT_NE(gem_req_default.find("\"maxOutputTokens\":4096"), std::string::npos);
+    EXPECT_EQ(gem_req_default.find("thinkingConfig"), std::string::npos)
+        << "thinkingConfig must be absent when thinking_budget == -1";
+
+    // thinking_budget == 0: disabled, thinkingConfig present with budget 0
+    AiConfig cfg_no_thinking;
+    cfg_no_thinking.max_tokens      = 2048;
+    cfg_no_thinking.thinking_budget = 0;
+    std::string gem_req_no_think = build_ai_request_json(AiProvider::Gemini, "gemini-2.5-flash", "sys", "hello", false, cfg_no_thinking);
+    EXPECT_NE(gem_req_no_think.find("\"thinkingConfig\":{\"thinkingBudget\":0}"), std::string::npos);
+
+    // thinking_budget == 8192: hydrogen-style reasoning budget
+    AiConfig cfg_thinking;
+    cfg_thinking.max_tokens      = 16384;
+    cfg_thinking.thinking_budget = 8192;
+    std::string gem_req_think = build_ai_request_json(AiProvider::Gemini, "gemini-2.5-pro", "sys", "hello", false, cfg_thinking);
+    EXPECT_NE(gem_req_think.find("\"maxOutputTokens\":16384"), std::string::npos);
+    EXPECT_NE(gem_req_think.find("\"thinkingConfig\":{\"thinkingBudget\":8192}"), std::string::npos);
+
+    // OpenAI-compatible: AiConfig max_tokens respected
+    AiConfig cfg_oai;
+    cfg_oai.max_tokens = 3000;
+    cfg_oai.temperature = 0.5;
+    std::string oai_req = build_ai_request_json(AiProvider::OpenAICompatible, "gpt-4o", "sys", "hello", true, cfg_oai);
+    EXPECT_NE(oai_req.find("\"max_tokens\":3000"), std::string::npos);
+    EXPECT_NE(oai_req.find("\"temperature\":0.5"), std::string::npos);
+
     std::string gem_resp = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Try retiring at 62.\\n```json\\n{\\\"retirement_age\\\": 62, \\\"enable_guardrails\\\": true}\\n```\"}]}}]}";
     std::string extracted = extract_ai_response_text(AiProvider::Gemini, gem_resp);
     EXPECT_NE(extracted.find("Try retiring at 62."), std::string::npos);

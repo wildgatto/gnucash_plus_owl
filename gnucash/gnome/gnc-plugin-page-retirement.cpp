@@ -274,6 +274,8 @@ struct GncPluginPageRetirementPrivate
     GtkEntry* entry_ai_key = nullptr;
     GtkEntry* entry_ai_question = nullptr;
     GtkComboBoxText* combo_ai_prompt = nullptr;
+    GtkComboBoxText* combo_ai_thinking = nullptr; ///< Gemini thinking budget preset
+    GtkSpinButton*   spin_ai_max_tokens = nullptr; ///< Max output tokens
     GtkTextView* tv_ai_system = nullptr;
     GtkTextView* tv_ai_response = nullptr;
     GtkLabel* lbl_ai_status = nullptr;
@@ -1013,6 +1015,12 @@ write_ai_settings_to_keyfile(GncPluginPageRetirementPrivate* priv, GKeyFile* kf,
     if (priv->combo_ai_prompt)
         g_key_file_set_integer(kf, group, "ai_prompt_preset",
                                gtk_combo_box_get_active(GTK_COMBO_BOX(priv->combo_ai_prompt)));
+    if (priv->combo_ai_thinking)
+        g_key_file_set_integer(kf, group, "ai_thinking_preset",
+                               gtk_combo_box_get_active(GTK_COMBO_BOX(priv->combo_ai_thinking)));
+    if (priv->spin_ai_max_tokens)
+        g_key_file_set_integer(kf, group, "ai_max_tokens",
+                               static_cast<int>(gtk_spin_button_get_value(priv->spin_ai_max_tokens)));
     if (priv->tv_ai_system)
     {
         GtkTextBuffer* sbuf = gtk_text_view_get_buffer(priv->tv_ai_system);
@@ -1204,6 +1212,12 @@ load_ai_settings(GncPluginPageRetirementPrivate* priv)
     if (priv->combo_ai_prompt)
         gtk_combo_box_set_active(GTK_COMBO_BOX(priv->combo_ai_prompt),
                                  std::clamp(read_int("ai_prompt_preset", 0), 0, 4));
+
+    if (priv->combo_ai_thinking)
+        gtk_combo_box_set_active(GTK_COMBO_BOX(priv->combo_ai_thinking),
+                                 std::clamp(read_int("ai_thinking_preset", 0), 0, 4));
+    if (priv->spin_ai_max_tokens)
+        gtk_spin_button_set_value(priv->spin_ai_max_tokens, read_int("ai_max_tokens", 4096));
 
     std::string sp = read_str("ai_system_prompt");
     if (!sp.empty() && priv->tv_ai_system)
@@ -3136,7 +3150,25 @@ send_ai_prompt(GncPluginPageRetirementPrivate* priv, const std::string& user_que
     }
     full_prompt += "\nCurrent Question: " + user_question;
     const bool use_stream = (provider != AiProvider::Gemini);
-    std::string body = build_ai_request_json(provider, model, sys_prompt, full_prompt, use_stream, 2048, 1200);
+
+    // Build AiConfig from UI widgets
+    AiConfig ai_cfg;
+    if (priv->spin_ai_max_tokens)
+        ai_cfg.max_tokens = static_cast<int>(gtk_spin_button_get_value(priv->spin_ai_max_tokens));
+    // Thinking budget (Gemini only): map combo index → token budget
+    // Index 0 = "Auto (model default)" → -1 (omit thinkingConfig)
+    // Index 1 = "Disabled (fastest)"   → 0
+    // Index 2 = "Low  (1 024)"         → 1024
+    // Index 3 = "Medium (8 192)"       → 8192
+    // Index 4 = "High (24 576)"        → 24576
+    if (provider == AiProvider::Gemini && priv->combo_ai_thinking)
+    {
+        static const int kBudgets[] = { -1, 0, 1024, 8192, 24576 };
+        int ti = std::clamp(gtk_combo_box_get_active(GTK_COMBO_BOX(priv->combo_ai_thinking)), 0, 4);
+        ai_cfg.thinking_budget = kBudgets[ti];
+    }
+
+    std::string body = build_ai_request_json(provider, model, sys_prompt, full_prompt, use_stream, ai_cfg);
 
     SoupMessage* msg = soup_message_new("POST", url.c_str());
     if (!msg)
@@ -4520,6 +4552,35 @@ gnc_plugin_page_retirement_create_widget(GncPluginPage* plugin_page)
     g_signal_connect(priv->combo_ai_prompt, "changed", G_CALLBACK(on_ai_prompt_preset_changed), priv);
     gtk_grid_attach(GTK_GRID(ai_cfg), gtk_label_new(_("Prompt Preset")), 0, 3, 1, 1);
     gtk_grid_attach(GTK_GRID(ai_cfg), GTK_WIDGET(priv->combo_ai_prompt), 1, 3, 4, 1);
+
+    // Row 4: Thinking budget (Gemini 2.5+) + Max output tokens
+    priv->combo_ai_thinking = GTK_COMBO_BOX_TEXT(gtk_combo_box_text_new());
+    gtk_combo_box_text_append_text(priv->combo_ai_thinking, _("Auto (model default)"));
+    gtk_combo_box_text_append_text(priv->combo_ai_thinking, _("Disabled – fastest, no reasoning"));
+    gtk_combo_box_text_append_text(priv->combo_ai_thinking, _("Low  – 1 024 thinking tokens"));
+    gtk_combo_box_text_append_text(priv->combo_ai_thinking, _("Medium – 8 192 thinking tokens"));
+    gtk_combo_box_text_append_text(priv->combo_ai_thinking, _("High – 24 576 thinking tokens"));
+    gtk_combo_box_set_active(GTK_COMBO_BOX(priv->combo_ai_thinking), 0);
+    g_signal_connect(priv->combo_ai_thinking, "changed", G_CALLBACK(on_ai_setting_changed), priv);
+    gtk_widget_set_tooltip_text(GTK_WIDGET(priv->combo_ai_thinking),
+        _("Gemini 2.5+ thinking level.\n"
+          "\"Auto\" lets the model decide; set \"Disabled\" for Gemini 2.0 and older models.\n"
+          "If you see a 'max tokens' error, increase Max Output Tokens and use a higher level."));
+
+    priv->spin_ai_max_tokens = GTK_SPIN_BUTTON(gtk_spin_button_new_with_range(256, 65536, 256));
+    gtk_spin_button_set_digits(priv->spin_ai_max_tokens, 0);
+    gtk_spin_button_set_value(priv->spin_ai_max_tokens, 4096);
+    g_signal_connect(priv->spin_ai_max_tokens, "value-changed", G_CALLBACK(on_ai_setting_changed), priv);
+    gtk_widget_set_tooltip_text(GTK_WIDGET(priv->spin_ai_max_tokens),
+        _("Maximum output tokens (all providers).\n"
+          "For Gemini 2.5 thinking models set this ≥ 4 096 so thinking tokens\n"
+          "plus the final answer fit. The API returns 'max tokens exceeded' otherwise."));
+
+    gtk_grid_attach(GTK_GRID(ai_cfg), gtk_label_new(_("Thinking (Gemini)")), 0, 4, 1, 1);
+    gtk_grid_attach(GTK_GRID(ai_cfg), GTK_WIDGET(priv->combo_ai_thinking), 1, 4, 2, 1);
+    gtk_grid_attach(GTK_GRID(ai_cfg), gtk_label_new(_("Max Tokens")), 3, 4, 1, 1);
+    gtk_grid_attach(GTK_GRID(ai_cfg), GTK_WIDGET(priv->spin_ai_max_tokens), 4, 4, 1, 1);
+
     gtk_box_pack_start(GTK_BOX(tab_ai), ai_cfg, FALSE, FALSE, 0);
 
     GtkWidget* sys_exp = gtk_expander_new(_("System Prompt (Editable — sent with every question)"));

@@ -2857,7 +2857,12 @@ send_estate_ai_prompt(GncPluginPageEstatePrivate* priv, const std::string& quest
     if (sys_prompt.empty()) sys_prompt = estate_ai_default_system_prompt();
     std::string full_prompt = build_estate_ai_summary(priv) + "\nQuestion: " + question;
     const bool use_stream = (provider != gnc::retirement::AiProvider::Gemini);
-    std::string body = gnc::retirement::build_ai_request_json(provider, model, sys_prompt, full_prompt, use_stream, 2048, 1200);
+    // For the estate page, use safe defaults: no thinking (Gemini 2.0-compatible) with a
+    // generous token limit.  Users can adjust by switching to the retirement planner AI tab.
+    gnc::retirement::AiConfig ai_cfg;
+    ai_cfg.max_tokens      = 2048;
+    ai_cfg.thinking_budget = -1; // omit thinkingConfig → works with all Gemini versions
+    std::string body = gnc::retirement::build_ai_request_json(provider, model, sys_prompt, full_prompt, use_stream, ai_cfg);
 
     SoupMessage* msg = soup_message_new("POST", url.c_str());
     if (!msg) { set_estate_ai_response(priv, "Invalid endpoint URL: " + url); return; }

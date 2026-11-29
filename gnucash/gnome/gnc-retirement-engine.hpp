@@ -445,6 +445,29 @@ enum class AiProvider
     OpenAICompatible = 2
 };
 
+/**
+ * Configuration for a single AI request.
+ *
+ * thinking_budget (Gemini only):
+ *   -1  = omit thinkingConfig entirely (model default; older Gemini 1.x/2.0 models)
+ *    0  = disabled  → thinkingConfig:{"thinkingBudget":0}  (no chain-of-thought)
+ *   >0  = explicit token budget for chain-of-thought (Gemini 2.5+)
+ *         Use 1024–8192 for lightweight to heavy reasoning.
+ *
+ * max_tokens:
+ *   Maximum number of output tokens for the model response.
+ *   For Gemini 2.5 thinking models set this high enough that thinking tokens
+ *   plus the final answer fit (e.g., 8192 or higher).  The API returns
+ *   RESOURCE_EXHAUSTED / "max tokens" when this is too small.
+ */
+struct AiConfig
+{
+    int  max_tokens      = 2048; ///< Max output tokens (all providers)
+    int  num_ctx         = 2048; ///< Context window hint (Ollama only)
+    int  thinking_budget = -1;   ///< Gemini thinking budget (-1=omit, 0=off, >0=token count)
+    double temperature   = 0.3;  ///< Sampling temperature
+};
+
 /** Build a privacy-safe, anonymized numeric summary of the plan and results for AI analysis. */
 std::string build_ai_plan_summary(const PlanInput& input,
                                   const PlanResult& result);
@@ -455,8 +478,7 @@ std::string build_ai_request_json(AiProvider provider,
                                   const std::string& system_prompt,
                                   const std::string& user_prompt,
                                   bool stream = false,
-                                  int num_ctx = 1024,
-                                  int max_tokens = 384);
+                                  const AiConfig& cfg = {});
 
 /** Extract assistant text from a provider JSON response (returns error message if unparseable). */
 std::string extract_ai_response_text(AiProvider provider,

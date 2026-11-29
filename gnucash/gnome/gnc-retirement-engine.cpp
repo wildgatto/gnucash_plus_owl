@@ -2240,8 +2240,7 @@ std::string build_ai_request_json(AiProvider provider,
                                   const std::string& system_prompt,
                                   const std::string& user_prompt,
                                   bool stream,
-                                  int num_ctx,
-                                  int max_tokens)
+                                  const AiConfig& cfg)
 {
     std::ostringstream oss;
     oss.imbue(std::locale::classic());
@@ -2249,7 +2248,12 @@ std::string build_ai_request_json(AiProvider provider,
     {
         oss << "{\"model\":\"" << json_escape(model) << "\","
             << "\"stream\":" << (stream ? "true" : "false") << ","
-            << "\"options\":{\"temperature\":0.3,\"repeat_penalty\":1.15,\"num_predict\":" << max_tokens << "},"
+            << "\"options\":{"
+            <<   "\"temperature\":" << cfg.temperature << ","
+            <<   "\"repeat_penalty\":1.15,"
+            <<   "\"num_predict\":" << cfg.max_tokens << ","
+            <<   "\"num_ctx\":" << cfg.num_ctx
+            << "},"
             << "\"messages\":["
             << "{\"role\":\"system\",\"content\":\"" << json_escape(system_prompt) << "\"},"
             << "{\"role\":\"user\",\"content\":\"" << json_escape(user_prompt) << "\"}"
@@ -2259,14 +2263,19 @@ std::string build_ai_request_json(AiProvider provider,
     {
         oss << "{\"system_instruction\":{\"parts\":[{\"text\":\"" << json_escape(system_prompt) << "\"}]},"
             << "\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"" << json_escape(user_prompt) << "\"}]}],"
-            << "\"generationConfig\":{\"temperature\":0.3,\"maxOutputTokens\":2048}}";
+            << "\"generationConfig\":{"
+            <<   "\"temperature\":" << cfg.temperature << ","
+            <<   "\"maxOutputTokens\":" << cfg.max_tokens;
+        if (cfg.thinking_budget >= 0)
+            oss << ",\"thinkingConfig\":{\"thinkingBudget\":" << cfg.thinking_budget << "}";
+        oss << "}}";
     }
     else
     {
         oss << "{\"model\":\"" << json_escape(model) << "\","
             << "\"stream\":" << (stream ? "true" : "false") << ","
-            << "\"temperature\":0.3,"
-            << "\"max_tokens\":" << max_tokens << ","
+            << "\"temperature\":" << cfg.temperature << ","
+            << "\"max_tokens\":" << cfg.max_tokens << ","
             << "\"messages\":["
             << "{\"role\":\"system\",\"content\":\"" << json_escape(system_prompt) << "\"},"
             << "{\"role\":\"user\",\"content\":\"" << json_escape(user_prompt) << "\"}"
