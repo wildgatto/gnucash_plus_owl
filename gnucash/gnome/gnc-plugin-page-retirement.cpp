@@ -61,7 +61,9 @@ struct MappedAccount
     double balance = 0.0;
     TaxBucket bucket = TaxBucket::Taxable;
     bool included = true;
+    bool spouse_owned = false;
 };
+
 
 enum class ChartMode
 {
@@ -101,8 +103,10 @@ enum
     ACCT_COL_BUCKET_STR,
     ACCT_COL_BUCKET_ID,
     ACCT_COL_ORIG_IDX,
+    ACCT_COL_OWNER_STR,
     NUM_ACCT_COLS
 };
+
 
 enum
 {
@@ -113,31 +117,53 @@ enum
     NUM_CMP_COLS
 };
 
+std::string fmt_grouped_int(double v)
+{
+    long long iv = std::llround(v);
+    unsigned long long uv = (iv < 0) ? static_cast<unsigned long long>(-(iv + 1)) + 1ULL
+                                     : static_cast<unsigned long long>(iv);
+    std::string raw = std::to_string(uv);
+    std::string out;
+    out.reserve(raw.size() + raw.size() / 3 + 2);
+    int cnt = 0;
+    for (auto it = raw.rbegin(); it != raw.rend(); ++it)
+    {
+        if (cnt > 0 && cnt % 3 == 0)
+            out.push_back(',');
+        out.push_back(*it);
+        ++cnt;
+    }
+    std::reverse(out.begin(), out.end());
+    return (iv < 0 ? "-$" : "$") + out;
+}
+
 std::string fmt_currency(double v)
 {
     char buf[64];
     double av = std::abs(v);
     const char* sign = (v < -0.5) ? "-" : "";
     if (av >= 1e6)
+    {
         std::snprintf(buf, sizeof(buf), "%s$%.2fM", sign, av / 1e6);
-    else
-        std::snprintf(buf, sizeof(buf), "%s$%'.0f", sign, std::round(av));
-    return std::string(buf);
+        return std::string(buf);
+    }
+    return fmt_grouped_int(v);
 }
 
 std::string fmt_table_dollar(double v)
 {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "$%'.0f", std::round(v));
-    return std::string(buf);
+    return fmt_grouped_int(v);
 }
+
 
 } // namespace
 
 struct GncPluginPageRetirementPrivate
 {
+    GncPluginPageRetirement* owner_page = nullptr;
     GtkWidget* root_widget = nullptr;
     GtkWidget* left_panel = nullptr;
+
 
     // Top display options
     GtkToggleButton* btn_toggle_params = nullptr;
@@ -179,6 +205,11 @@ struct GncPluginPageRetirementPrivate
     GtkCheckButton* chk_enable_aca = nullptr;
     GtkSpinButton* spin_aca_bench = nullptr;
     GtkCheckButton* chk_aca_cliff = nullptr;
+    GtkSpinButton* spin_aca_hh_size = nullptr;
+    GtkCheckButton* chk_early_penalty = nullptr;
+    GtkCheckButton* chk_rule_of_55 = nullptr;
+    GtkCheckButton* chk_sp_rule_of_55 = nullptr;
+
     GtkCheckButton* chk_reinvest_rmd = nullptr;
     GtkCheckButton* chk_enable_guardrails = nullptr;
     GtkCheckButton* chk_enable_glide = nullptr;
@@ -282,8 +313,12 @@ struct GncPluginPageRetirementPrivate
     GtkLabel* lbl_ai_diff = nullptr;
     GtkWidget* btn_ai_apply = nullptr;
     GtkWidget* btn_ai_stop = nullptr;
+    GtkWidget* btn_run = nullptr;
+    GCancellable* plan_cancel = nullptr;
     SoupSession* soup_session = nullptr;
     GCancellable* ai_cancel = nullptr;
+    GCancellable* ai_models_cancel = nullptr;
+
     bool updating_ai_ui = false;
     bool has_ai_suggestion = false;
     PlanInput ai_suggested_input;
@@ -333,7 +368,9 @@ static void
 gnc_plugin_page_retirement_init(GncPluginPageRetirement* page)
 {
     auto priv = GNC_PLUGIN_PAGE_RETIREMENT_GET_PRIVATE(page);
+    priv->owner_page = page;
     new (&priv->accounts) std::vector<MappedAccount>();
+
     new (&priv->events) std::vector<CashflowEvent>();
     new (&priv->last_plan_path) std::string();
     new (&priv->last_input) PlanInput();
@@ -378,8 +415,12 @@ compute_buckets_from_accounts(const std::vector<MappedAccount>& accounts)
                 b.taxable_basis += a.balance * 0.70;
                 break;
             case TaxBucket::TaxDeferred:
-                b.tax_deferred += a.balance;
+                if (a.spouse_owned)
+                    b.spouse_tax_deferred += a.balance;
+                else
+                    b.tax_deferred += a.balance;
                 break;
+
             case TaxBucket::TaxFree:
                 b.tax_free += a.balance;
                 break;
@@ -397,10 +438,11 @@ static void
 update_bucket_summary_label(GncPluginPageRetirementPrivate* priv)
 {
     AccountBuckets b = compute_buckets_from_accounts(priv->accounts);
-    std::string txt = "<b>Balances:</b>  "
+    std::string txt = "<b>Balances:</b> "
         + std::string("Taxable ") + fmt_currency(b.taxable)
-        + "  •  401k/IRA " + fmt_currency(b.tax_deferred)
-        + "  •  Roth " + fmt_currency(b.tax_free)
+        + " • 401k/IRA " + fmt_currency(b.tax_deferred + b.spouse_tax_deferred)
+        + " • Roth " + fmt_currency(b.tax_free)
+
         + "  •  HSA " + fmt_currency(b.hsa)
         + "  •  <b>Total " + fmt_currency(b.total()) + "</b>";
     gtk_label_set_markup(priv->lbl_bucket_summary, txt.c_str());
@@ -465,7 +507,9 @@ sync_acct_store_from_accounts(GncPluginPageRetirementPrivate* priv)
                            ACCT_COL_BUCKET_STR, bucket_label(ma.bucket),
                            ACCT_COL_BUCKET_ID, static_cast<int>(ma.bucket),
                            ACCT_COL_ORIG_IDX, static_cast<int>(i),
+                           ACCT_COL_OWNER_STR, ma.spouse_owned ? "Spouse" : "Primary",
                            -1);
+
     }
     update_bucket_summary_label(priv);
 }
@@ -749,6 +793,15 @@ read_plan_input_from_ui(GncPluginPageRetirementPrivate* priv)
     in.enable_aca = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(priv->chk_enable_aca));
     in.aca_benchmark_premium = gtk_spin_button_get_value(priv->spin_aca_bench);
     in.aca_enforce_400_cliff = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(priv->chk_aca_cliff));
+    if (priv->spin_aca_hh_size)
+        in.aca_household_size = gtk_spin_button_get_value_as_int(priv->spin_aca_hh_size);
+    if (priv->chk_early_penalty)
+        in.model_early_withdrawal_penalty = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(priv->chk_early_penalty));
+    if (priv->chk_rule_of_55)
+        in.rule_of_55_eligible = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(priv->chk_rule_of_55));
+    if (priv->chk_sp_rule_of_55)
+        in.spouse_rule_of_55_eligible = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(priv->chk_sp_rule_of_55));
+
     in.reinvest_rmd_surplus = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(priv->chk_reinvest_rmd));
     in.enable_guardrails = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(priv->chk_enable_guardrails));
     in.guardrail_upper_wr = gtk_spin_button_get_value(priv->spin_gr_upper) / 100.0;
@@ -801,8 +854,9 @@ sync_event_store(GncPluginPageRetirementPrivate* priv)
     if (!priv->event_store)
         return;
     gtk_list_store_clear(priv->event_store);
-    for (const auto& ev : priv->events)
+    for (size_t i = 0; i < priv->events.size(); ++i)
     {
+        const auto& ev = priv->events[i];
         GtkTreeIter it;
         gtk_list_store_append(priv->event_store, &it);
         std::string amt_str = (ev.amount_real >= 0 ? "+" : "-") + fmt_table_dollar(std::abs(ev.amount_real));
@@ -811,9 +865,11 @@ sync_event_store(GncPluginPageRetirementPrivate* priv)
                            1, ev.name.c_str(),
                            2, amt_str.c_str(),
                            3, bucket_label(ev.bucket),
+                           4, static_cast<gint>(i),
                            -1);
     }
 }
+
 
 static void
 update_spouse_sensitivity(GncPluginPageRetirementPrivate* priv)
@@ -873,6 +929,15 @@ apply_plan_input_to_ui(GncPluginPageRetirementPrivate* priv, const PlanInput& in
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(priv->chk_enable_aca), in.enable_aca);
     gtk_spin_button_set_value(priv->spin_aca_bench, in.aca_benchmark_premium);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(priv->chk_aca_cliff), in.aca_enforce_400_cliff);
+    if (priv->spin_aca_hh_size)
+        gtk_spin_button_set_value(priv->spin_aca_hh_size, in.aca_household_size);
+    if (priv->chk_early_penalty)
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(priv->chk_early_penalty), in.model_early_withdrawal_penalty);
+    if (priv->chk_rule_of_55)
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(priv->chk_rule_of_55), in.rule_of_55_eligible);
+    if (priv->chk_sp_rule_of_55)
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(priv->chk_sp_rule_of_55), in.spouse_rule_of_55_eligible);
+
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(priv->chk_reinvest_rmd), in.reinvest_rmd_surplus);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(priv->chk_enable_guardrails), in.enable_guardrails);
     gtk_spin_button_set_value(priv->spin_gr_upper, in.guardrail_upper_wr * 100.0);
@@ -986,10 +1051,11 @@ ai_config_file_path()
 }
 
 static void
-write_ai_settings_to_keyfile(GncPluginPageRetirementPrivate* priv, GKeyFile* kf, const char* group)
+write_ai_settings_to_keyfile(GncPluginPageRetirementPrivate* priv, GKeyFile* kf, const char* group, bool include_api_key)
 {
     if (!priv || !kf || !group)
         return;
+
     int p_idx = priv->combo_ai_provider
               ? std::clamp(gtk_combo_box_get_active(GTK_COMBO_BOX(priv->combo_ai_provider)), 0, 2)
               : 0;
@@ -1010,7 +1076,17 @@ write_ai_settings_to_keyfile(GncPluginPageRetirementPrivate* priv, GKeyFile* kf,
     if (priv->entry_ai_model)
         set_str("ai_model", "ai_model", gtk_entry_get_text(priv->entry_ai_model));
     if (priv->entry_ai_key)
-        set_str("ai_api_key", "ai_api_key", gtk_entry_get_text(priv->entry_ai_key));
+    {
+        if (include_api_key)
+            set_str("ai_api_key", "ai_api_key", gtk_entry_get_text(priv->entry_ai_key));
+        else
+        {
+            g_key_file_remove_key(kf, group, "ai_api_key", nullptr);
+            for (int i = 0; i <= 2; ++i)
+                g_key_file_remove_key(kf, group, ("ai_api_key_" + std::to_string(i)).c_str(), nullptr);
+        }
+    }
+
 
     if (priv->combo_ai_prompt)
         g_key_file_set_integer(kf, group, "ai_prompt_preset",
@@ -1046,7 +1122,7 @@ save_ai_settings(GncPluginPageRetirementPrivate* priv, bool flush_book_state = f
     {
         GKeyFile* kf = g_key_file_new();
         g_key_file_load_from_file(kf, cfg_path.c_str(), G_KEY_FILE_KEEP_COMMENTS, nullptr);
-        write_ai_settings_to_keyfile(priv, kf, STATE_GROUP_AI);
+        write_ai_settings_to_keyfile(priv, kf, STATE_GROUP_AI, true);
         if (gchar* dir = g_path_get_dirname(cfg_path.c_str()))
         {
             g_mkdir_with_parents(dir, 0700);
@@ -1055,11 +1131,12 @@ save_ai_settings(GncPluginPageRetirementPrivate* priv, bool flush_book_state = f
         g_key_file_save_to_file(kf, cfg_path.c_str(), nullptr);
         g_chmod(cfg_path.c_str(), 0600);
         g_key_file_free(kf);
-    }
+        }
 
-    if (GKeyFile* state = gnc_state_get_current())
-    {
-        write_ai_settings_to_keyfile(priv, state, STATE_GROUP_PLAN);
+        if (GKeyFile* state = gnc_state_get_current())
+        {
+            write_ai_settings_to_keyfile(priv, state, STATE_GROUP_PLAN, false);
+
         if (flush_book_state && gnc_current_session_exist())
         {
             if (QofSession* sess = gnc_get_current_session())
@@ -1268,6 +1345,11 @@ save_state_to_book(GncPluginPageRetirementPrivate* priv, bool flush_to_disk = tr
     g_key_file_set_boolean(state, STATE_GROUP_PLAN, "enable_aca", in.enable_aca);
     g_key_file_set_double(state, STATE_GROUP_PLAN, "aca_benchmark_premium", in.aca_benchmark_premium);
     g_key_file_set_boolean(state, STATE_GROUP_PLAN, "aca_enforce_400_cliff", in.aca_enforce_400_cliff);
+    g_key_file_set_integer(state, STATE_GROUP_PLAN, "aca_household_size", in.aca_household_size);
+    g_key_file_set_boolean(state, STATE_GROUP_PLAN, "model_early_withdrawal_penalty", in.model_early_withdrawal_penalty);
+    g_key_file_set_boolean(state, STATE_GROUP_PLAN, "rule_of_55_eligible", in.rule_of_55_eligible);
+    g_key_file_set_boolean(state, STATE_GROUP_PLAN, "spouse_rule_of_55_eligible", in.spouse_rule_of_55_eligible);
+
     g_key_file_set_boolean(state, STATE_GROUP_PLAN, "reinvest_rmd_surplus", in.reinvest_rmd_surplus);
     g_key_file_set_boolean(state, STATE_GROUP_PLAN, "enable_guardrails", in.enable_guardrails);
     g_key_file_set_double(state, STATE_GROUP_PLAN, "guardrail_upper_wr", in.guardrail_upper_wr);
@@ -1320,8 +1402,9 @@ save_state_to_book(GncPluginPageRetirementPrivate* priv, bool flush_to_disk = tr
     else
         g_key_file_remove_key(state, STATE_GROUP_PLAN, "last_owlplan_path", nullptr);
 
-    write_ai_settings_to_keyfile(priv, state, STATE_GROUP_PLAN);
+    write_ai_settings_to_keyfile(priv, state, STATE_GROUP_PLAN, false);
     save_ai_settings(priv, false);
+
 
     g_key_file_remove_group(state, STATE_GROUP_ACCTS, nullptr);
     g_key_file_remove_group(state, STATE_GROUP_EXCLUDED, nullptr);
@@ -1438,6 +1521,11 @@ load_state_from_book(GncPluginPageRetirementPrivate* priv)
     in.enable_aca = get_bool("enable_aca", in.enable_aca);
     in.aca_benchmark_premium = std::max(0.0, get_dbl("aca_benchmark_premium", in.aca_benchmark_premium));
     in.aca_enforce_400_cliff = get_bool("aca_enforce_400_cliff", in.aca_enforce_400_cliff);
+    in.aca_household_size = std::clamp(get_int("aca_household_size", in.aca_household_size), 0, 12);
+    in.model_early_withdrawal_penalty = get_bool("model_early_withdrawal_penalty", in.model_early_withdrawal_penalty);
+    in.rule_of_55_eligible = get_bool("rule_of_55_eligible", in.rule_of_55_eligible);
+    in.spouse_rule_of_55_eligible = get_bool("spouse_rule_of_55_eligible", in.spouse_rule_of_55_eligible);
+
     in.reinvest_rmd_surplus = get_bool("reinvest_rmd_surplus", in.reinvest_rmd_surplus);
     in.enable_guardrails = get_bool("enable_guardrails", in.enable_guardrails);
     in.guardrail_upper_wr = std::clamp(get_dbl("guardrail_upper_wr", in.guardrail_upper_wr), 0.02, 0.20);
@@ -1514,6 +1602,7 @@ load_state_from_book(GncPluginPageRetirementPrivate* priv)
     apply_plan_input_to_ui(priv, in);
 
     // Automatically load the last saved/opened .owlplan file if it still exists
+    bool loaded_owlplan = false;
     if (gchar* last_path = g_key_file_get_string(state, STATE_GROUP_PLAN, "last_owlplan_path", nullptr))
     {
         if (last_path[0] != '\0' && g_file_test(last_path, G_FILE_TEST_IS_REGULAR))
@@ -1528,6 +1617,7 @@ load_state_from_book(GncPluginPageRetirementPrivate* priv)
                 if (deserialize_plan_ini(std::string(contents, length), file_in, file_ov, &file_ex))
                 {
                     priv->last_plan_path = last_path;
+                    loaded_owlplan = true;
                     apply_plan_input_to_ui(priv, file_in);
                     apply_account_overrides_to_ui(priv, file_ov, file_ex);
                 }
@@ -1546,7 +1636,8 @@ load_state_from_book(GncPluginPageRetirementPrivate* priv)
     if (priv->left_panel)
         gtk_widget_set_visible(priv->left_panel, show_params);
 
-    if (g_key_file_has_group(state, STATE_GROUP_ACCTS))
+    if (!loaded_owlplan && g_key_file_has_group(state, STATE_GROUP_ACCTS))
+
     {
         gsize nkeys = 0;
         gchar** keys = g_key_file_get_keys(state, STATE_GROUP_ACCTS, &nkeys, nullptr);
@@ -1583,7 +1674,8 @@ load_state_from_book(GncPluginPageRetirementPrivate* priv)
         apply_account_overrides_to_ui(priv, overrides, excluded);
     }
 
-    if (g_key_file_has_group(state, STATE_GROUP_EXCLUDED))
+    if (!loaded_owlplan && g_key_file_has_group(state, STATE_GROUP_EXCLUDED))
+
     {
         gsize nkeys = 0;
         gchar** keys = g_key_file_get_keys(state, STATE_GROUP_EXCLUDED, &nkeys, nullptr);
@@ -1628,14 +1720,66 @@ load_state_from_book(GncPluginPageRetirementPrivate* priv)
     }
 }
 
-static void
-run_planner(GncPluginPageRetirementPrivate* priv)
+struct PlannerTaskPayload
 {
-    PlanInput in = read_plan_input_from_ui(priv);
+    PlanInput input;
+    PlanResult result;
+    std::vector<StressScenarioResult> stress;
+    SensitivityMatrix sensitivity;
+    HistoricalSummary historical;
+    std::vector<SsBreakEvenRow> ss_breakeven;
+    GWeakRef page_ref{};
 
+    explicit PlannerTaskPayload(GncPluginPageRetirement* page, PlanInput in)
+        : input(std::move(in))
+    {
+        g_weak_ref_init(&page_ref, page);
+    }
+    ~PlannerTaskPayload()
+    {
+        g_weak_ref_clear(&page_ref);
+    }
+};
+
+static void
+planner_task_worker(GTask* task, gpointer /*source*/, gpointer task_data, GCancellable* cancellable)
+{
+    auto* p = static_cast<PlannerTaskPayload*>(task_data);
+    if (g_cancellable_is_cancelled(cancellable))
+    {
+        g_task_return_boolean(task, FALSE);
+        return;
+    }
+    p->result = optimize_plan(p->input);
+    if (g_cancellable_is_cancelled(cancellable))
+    {
+        g_task_return_boolean(task, FALSE);
+        return;
+    }
+    p->stress = run_sequence_stress_tests(
+        p->input, p->result.chosen_strategy, p->result.chosen_ss_age,
+        p->result.sustainable_spending_real, p->result.chosen_spouse_ss_age);
+    p->sensitivity = run_sensitivity_matrix(
+        p->input, p->result.chosen_strategy, p->result.chosen_ss_age,
+        p->result.sustainable_spending_real, p->result.chosen_spouse_ss_age);
+    p->historical = run_historical_backtests(
+        p->input, p->result.chosen_strategy, p->result.chosen_ss_age,
+        p->result.sustainable_spending_real, p->result.chosen_spouse_ss_age);
+    p->ss_breakeven = compute_ss_breakeven(p->input);
+    g_task_return_boolean(task, TRUE);
+}
+
+static void
+apply_planner_results_to_ui(GncPluginPageRetirementPrivate* priv, PlannerTaskPayload& payload)
+{
+    const PlanInput& in = payload.input;
     priv->last_input = in;
-    priv->last_result = optimize_plan(in);
+    priv->last_result = std::move(payload.result);
     const PlanResult& res = priv->last_result;
+
+    if (priv->btn_run)
+        gtk_widget_set_sensitive(priv->btn_run, TRUE);
+
 
     if (GKeyFile* st = gnc_state_get_current())
     {
@@ -1686,9 +1830,8 @@ run_planner(GncPluginPageRetirementPrivate* priv)
     // Populate Stress Scenarios & 5x5 Sensitivity Matrix
     if (priv->stress_store && priv->sens_store)
     {
-        const auto stress = run_sequence_stress_tests(
-            in, res.chosen_strategy, res.chosen_ss_age,
-            res.sustainable_spending_real, res.chosen_spouse_ss_age);
+        const auto& stress = payload.stress;
+
         gtk_list_store_clear(priv->stress_store);
         for (const auto& sr : stress)
         {
@@ -1704,9 +1847,8 @@ run_planner(GncPluginPageRetirementPrivate* priv)
                                -1);
         }
 
-        const auto mat = run_sensitivity_matrix(
-            in, res.chosen_strategy, res.chosen_ss_age,
-            res.sustainable_spending_real, res.chosen_spouse_ss_age);
+        const auto& mat = payload.sensitivity;
+
         const char* pct_lbls[5] = { "85%", "92.5%", "100%", "107.5%", "115%" };
         for (size_t c = 0; c < 5 && c < mat.spending_levels.size(); ++c)
         {
@@ -1750,9 +1892,8 @@ run_planner(GncPluginPageRetirementPrivate* priv)
 
     if (priv->hist_store)
     {
-        auto hist = run_historical_backtests(
-            in, res.chosen_strategy, res.chosen_ss_age,
-            res.sustainable_spending_real, res.chosen_spouse_ss_age);
+        const auto& hist = payload.historical;
+
         if (priv->lbl_hist_summary)
         {
             char hbuf[128];
@@ -1780,7 +1921,8 @@ run_planner(GncPluginPageRetirementPrivate* priv)
 
     if (priv->ss_be_store)
     {
-        auto be_rows = compute_ss_breakeven(in);
+        const auto& be_rows = payload.ss_breakeven;
+
         gtk_list_store_clear(priv->ss_be_store);
         for (const auto& r : be_rows)
         {
@@ -1810,10 +1952,54 @@ run_planner(GncPluginPageRetirementPrivate* priv)
         gtk_widget_queue_draw(GTK_WIDGET(priv->chart_area));
 
     save_state_to_book(priv);
-}
+    }
 
-static gboolean
-on_chart_draw(GtkWidget* widget, cairo_t* cr, gpointer user_data)
+    static void
+    on_planner_task_done(GObject* /*source*/, GAsyncResult* res, gpointer /*user_data*/)
+    {
+        GTask* task = G_TASK(res);
+        auto* payload = static_cast<PlannerTaskPayload*>(g_task_get_task_data(task));
+        if (!payload)
+            return;
+        GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&payload->page_ref));
+        if (!page_obj)
+            return;
+        struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
+        auto* priv = GNC_PLUGIN_PAGE_RETIREMENT_GET_PRIVATE(GNC_PLUGIN_PAGE_RETIREMENT(page_obj));
+        if (!priv || !priv->root_widget)
+            return;
+        if (g_task_propagate_boolean(task, nullptr))
+            apply_planner_results_to_ui(priv, *payload);
+        else if (priv->btn_run)
+            gtk_widget_set_sensitive(priv->btn_run, TRUE);
+    }
+
+    static void
+    run_planner(GncPluginPageRetirementPrivate* priv)
+    {
+        if (!priv || !priv->owner_page)
+            return;
+        if (priv->plan_cancel)
+        {
+            g_cancellable_cancel(priv->plan_cancel);
+            g_object_unref(priv->plan_cancel);
+        }
+        priv->plan_cancel = g_cancellable_new();
+        if (priv->btn_run)
+            gtk_widget_set_sensitive(priv->btn_run, FALSE);
+        if (priv->lbl_kpi_rec_val)
+            gtk_label_set_text(priv->lbl_kpi_rec_val, _("Optimizing retirement plan..."));
+
+        auto* payload = new PlannerTaskPayload(priv->owner_page, read_plan_input_from_ui(priv));
+        GTask* task = g_task_new(nullptr, priv->plan_cancel, on_planner_task_done, nullptr);
+        g_task_set_task_data(task, payload, [](gpointer p) { delete static_cast<PlannerTaskPayload*>(p); });
+        g_task_run_in_thread(task, planner_task_worker);
+        g_object_unref(task);
+    }
+
+    static gboolean
+    on_chart_draw(GtkWidget* widget, cairo_t* cr, gpointer user_data)
+
 {
     auto* priv = static_cast<GncPluginPageRetirementPrivate*>(user_data);
     const auto& sched = priv->last_result.schedule;
@@ -2721,24 +2907,44 @@ on_ai_provider_changed(GtkComboBox*, gpointer user_data)
 
 struct AiCallCtx
 {
-    GncPluginPageRetirementPrivate* priv = nullptr;
+    GWeakRef page_ref{};
     AiProvider provider = AiProvider::Ollama;
+
+    AiCallCtx(GncPluginPageRetirement* page, AiProvider p) : provider(p)
+    {
+        g_weak_ref_init(&page_ref, page);
+    }
+    ~AiCallCtx()
+    {
+        g_weak_ref_clear(&page_ref);
+    }
+    AiCallCtx(const AiCallCtx&) = delete;
+    AiCallCtx& operator=(const AiCallCtx&) = delete;
 };
 
 static void
 on_ai_models_finished(GObject* source, GAsyncResult* res, gpointer user_data)
 {
     std::unique_ptr<AiCallCtx> ctx(static_cast<AiCallCtx*>(user_data));
-    GncPluginPageRetirementPrivate* priv = ctx->priv;
     GError* err = nullptr;
     GBytes* bytes = soup_session_send_and_read_finish(SOUP_SESSION(source), res, &err);
 
+    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
+    if (!page_obj)
+    {
+        if (bytes) g_bytes_unref(bytes);
+        if (err) g_error_free(err);
+        return;
+    }
+    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
+    auto* priv = GNC_PLUGIN_PAGE_RETIREMENT_GET_PRIVATE(GNC_PLUGIN_PAGE_RETIREMENT(page_obj));
     if (!priv || !priv->root_widget)
     {
         if (bytes) g_bytes_unref(bytes);
         if (err) g_error_free(err);
         return;
     }
+
 
     if (!bytes)
     {
@@ -2823,9 +3029,16 @@ on_ai_refresh_models_clicked(GtkButton*, gpointer user_data)
     if (priv->lbl_ai_status)
         gtk_label_set_text(priv->lbl_ai_status, _("Fetching models..."));
 
-    auto* ctx = new AiCallCtx{priv, provider};
-    soup_session_send_and_read_async(priv->soup_session, msg, G_PRIORITY_DEFAULT, nullptr,
+    if (priv->ai_models_cancel)
+    {
+        g_cancellable_cancel(priv->ai_models_cancel);
+        g_object_unref(priv->ai_models_cancel);
+    }
+    priv->ai_models_cancel = g_cancellable_new();
+    auto* ctx = new AiCallCtx(priv->owner_page, provider);
+    soup_session_send_and_read_async(priv->soup_session, msg, G_PRIORITY_DEFAULT, priv->ai_models_cancel,
                                      on_ai_models_finished, ctx);
+
     g_object_unref(msg);
 }
 
@@ -2843,23 +3056,42 @@ append_ai_response_text(GncPluginPageRetirementPrivate* priv, const std::string&
 
 struct AiStreamCtx
 {
-    GncPluginPageRetirementPrivate* priv = nullptr;
+    GWeakRef page_ref{};
     AiProvider provider = AiProvider::Ollama;
     GInputStream* stream = nullptr;
     std::string line_buf;
     std::string full_reply;
     std::string user_question;
     bool cleared_thinking = false;
+
+    AiStreamCtx(GncPluginPageRetirement* page, AiProvider p) : provider(p)
+    {
+        g_weak_ref_init(&page_ref, page);
+    }
+    ~AiStreamCtx()
+    {
+        g_weak_ref_clear(&page_ref);
+    }
+    AiStreamCtx(const AiStreamCtx&) = delete;
+    AiStreamCtx& operator=(const AiStreamCtx&) = delete;
 };
 
 static void
 finish_ai_stream(std::unique_ptr<AiStreamCtx> ctx, const char* err_msg = nullptr)
 {
-    GncPluginPageRetirementPrivate* priv = ctx->priv;
     if (ctx->stream)
+    {
         g_object_unref(ctx->stream);
+        ctx->stream = nullptr;
+    }
+    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
+    if (!page_obj)
+        return;
+    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
+    auto* priv = GNC_PLUGIN_PAGE_RETIREMENT_GET_PRIVATE(GNC_PLUGIN_PAGE_RETIREMENT(page_obj));
     if (!priv || !priv->root_widget)
         return;
+
 
     if (priv->btn_ai_stop)
         gtk_widget_set_sensitive(priv->btn_ai_stop, FALSE);
@@ -2942,16 +3174,27 @@ static void
 on_ai_stream_read(GObject* source, GAsyncResult* res, gpointer user_data)
 {
     std::unique_ptr<AiStreamCtx> ctx(static_cast<AiStreamCtx*>(user_data));
-    GncPluginPageRetirementPrivate* priv = ctx->priv;
     GError* err = nullptr;
     GBytes* bytes = g_input_stream_read_bytes_finish(G_INPUT_STREAM(source), res, &err);
 
-    if (!priv || !priv->root_widget)
+    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
+    if (!page_obj)
     {
+        if (ctx->stream) { g_object_unref(ctx->stream); ctx->stream = nullptr; }
         if (bytes) g_bytes_unref(bytes);
         if (err) g_error_free(err);
         return;
     }
+    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
+    auto* priv = GNC_PLUGIN_PAGE_RETIREMENT_GET_PRIVATE(GNC_PLUGIN_PAGE_RETIREMENT(page_obj));
+    if (!priv || !priv->root_widget)
+    {
+        if (ctx->stream) { g_object_unref(ctx->stream); ctx->stream = nullptr; }
+        if (bytes) g_bytes_unref(bytes);
+        if (err) g_error_free(err);
+        return;
+    }
+
 
     if (!bytes)
     {
@@ -3002,16 +3245,25 @@ static void
 on_ai_gemini_finished(GObject* source, GAsyncResult* res, gpointer user_data)
 {
     std::unique_ptr<AiStreamCtx> ctx(static_cast<AiStreamCtx*>(user_data));
-    GncPluginPageRetirementPrivate* priv = ctx->priv;
     GError* err = nullptr;
     GBytes* bytes = soup_session_send_and_read_finish(SOUP_SESSION(source), res, &err);
 
+    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
+    if (!page_obj)
+    {
+        if (bytes) g_bytes_unref(bytes);
+        if (err) g_error_free(err);
+        return;
+    }
+    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
+    auto* priv = GNC_PLUGIN_PAGE_RETIREMENT_GET_PRIVATE(GNC_PLUGIN_PAGE_RETIREMENT(page_obj));
     if (!priv || !priv->root_widget)
     {
         if (bytes) g_bytes_unref(bytes);
         if (err) g_error_free(err);
         return;
     }
+
 
     if (priv->btn_ai_stop)
         gtk_widget_set_sensitive(priv->btn_ai_stop, FALSE);
@@ -3042,16 +3294,25 @@ static void
 on_ai_send_opened(GObject* source, GAsyncResult* res, gpointer user_data)
 {
     std::unique_ptr<AiStreamCtx> ctx(static_cast<AiStreamCtx*>(user_data));
-    GncPluginPageRetirementPrivate* priv = ctx->priv;
     GError* err = nullptr;
     GInputStream* in_stream = soup_session_send_finish(SOUP_SESSION(source), res, &err);
 
+    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
+    if (!page_obj)
+    {
+        if (in_stream) g_object_unref(in_stream);
+        if (err) g_error_free(err);
+        return;
+    }
+    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
+    auto* priv = GNC_PLUGIN_PAGE_RETIREMENT_GET_PRIVATE(GNC_PLUGIN_PAGE_RETIREMENT(page_obj));
     if (!priv || !priv->root_widget)
     {
         if (in_stream) g_object_unref(in_stream);
         if (err) g_error_free(err);
         return;
     }
+
 
     if (!in_stream)
     {
@@ -3200,8 +3461,9 @@ send_ai_prompt(GncPluginPageRetirementPrivate* priv, const std::string& user_que
         gtk_label_set_text(priv->lbl_ai_status, use_stream ? _("Connecting / loading model...") : _("Contacting Gemini..."));
     set_ai_response_text(priv, use_stream ? "Thinking (streaming tokens)..." : "Thinking...");
 
-    auto* ctx = new AiStreamCtx{priv, provider};
+    auto* ctx = new AiStreamCtx(priv->owner_page, provider);
     ctx->user_question = user_question;
+
     if (use_stream)
         soup_session_send_async(priv->soup_session, msg, G_PRIORITY_DEFAULT, priv->ai_cancel,
                                 on_ai_send_opened, ctx);
@@ -3497,19 +3759,8 @@ on_remove_event_clicked(GtkButton*, gpointer user_data)
     GtkTreeModel* model = nullptr;
     if (gtk_tree_selection_get_selected(sel, &model, &iter))
     {
-        gint age = 0;
-        gchar* name = nullptr;
-        gtk_tree_model_get(model, &iter, 0, &age, 1, &name, -1);
-        int idx = -1;
-        for (size_t i = 0; i < priv->events.size(); ++i)
-        {
-            if (priv->events[i].age == age && name && priv->events[i].name == name)
-            {
-                idx = static_cast<int>(i);
-                break;
-            }
-        }
-        g_free(name);
+        gint idx = -1;
+        gtk_tree_model_get(model, &iter, 4, &idx, -1);
         if (idx >= 0 && idx < static_cast<int>(priv->events.size()))
         {
             priv->events.erase(priv->events.begin() + idx);
@@ -3517,6 +3768,7 @@ on_remove_event_clicked(GtkButton*, gpointer user_data)
             run_planner(priv);
         }
     }
+
 }
 
 static void
@@ -3758,8 +4010,37 @@ on_bucket_edited(GtkCellRendererText*, gchar* path_str, gchar* new_text, gpointe
     gtk_tree_path_free(sort_path);
 }
 
+static void
+on_owner_edited(GtkCellRendererText*, gchar* path_str, gchar* new_text, gpointer user_data)
+{
+    auto* priv = static_cast<GncPluginPageRetirementPrivate*>(user_data);
+    GtkTreePath* sort_path = gtk_tree_path_new_from_string(path_str);
+    GtkTreeIter sort_iter;
+    GtkTreeModel* top_model = priv->acct_sort ? GTK_TREE_MODEL(priv->acct_sort) : GTK_TREE_MODEL(priv->acct_filter);
+    if (gtk_tree_model_get_iter(top_model, &sort_iter, sort_path))
+    {
+        GtkTreeIter filt_iter;
+        if (priv->acct_sort)
+            gtk_tree_model_sort_convert_iter_to_child_iter(priv->acct_sort, &filt_iter, &sort_iter);
+        else
+            filt_iter = sort_iter;
+        GtkTreeIter child_iter;
+        gtk_tree_model_filter_convert_iter_to_child_iter(priv->acct_filter, &child_iter, &filt_iter);
+        int orig_idx = -1;
+        gtk_tree_model_get(GTK_TREE_MODEL(priv->acct_store), &child_iter, ACCT_COL_ORIG_IDX, &orig_idx, -1);
+        const bool is_sp = (g_strcmp0(new_text, "Spouse") == 0);
+        if (orig_idx >= 0 && orig_idx < static_cast<int>(priv->accounts.size()))
+            priv->accounts[static_cast<size_t>(orig_idx)].spouse_owned = is_sp;
+        gtk_list_store_set(priv->acct_store, &child_iter, ACCT_COL_OWNER_STR, is_sp ? "Spouse" : "Primary", -1);
+        update_bucket_summary_label(priv);
+        run_planner(priv);
+    }
+    gtk_tree_path_free(sort_path);
+}
+
 static GtkSpinButton*
 add_spin_row(GtkGrid* grid, int& row, const char* label_txt,
+
              double min_v, double max_v, double step, double init_v, int digits = 0)
 {
     GtkWidget* lbl = gtk_label_new(label_txt);
@@ -3861,7 +4142,9 @@ gnc_plugin_page_retirement_create_widget(GncPluginPage* plugin_page)
     gtk_box_pack_start(GTK_BOX(top_bar), GTK_WIDGET(priv->chk_real_dollars), FALSE, FALSE, 0);
 
     GtkWidget* btn_run = gtk_button_new_with_label(_("Run Optimization"));
+    priv->btn_run = btn_run;
     gtk_style_context_add_class(gtk_widget_get_style_context(btn_run), "suggested-action");
+
     g_signal_connect(btn_run, "clicked", G_CALLBACK(on_run_clicked), priv);
     gtk_box_pack_end(GTK_BOX(top_bar), btn_run, FALSE, FALSE, 0);
 
@@ -4022,6 +4305,15 @@ gnc_plugin_page_retirement_create_widget(GncPluginPage* plugin_page)
     priv->chk_aca_cliff = GTK_CHECK_BUTTON(gtk_check_button_new_with_label(_("Enforce 400% FPL ACA Cliff")));
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(priv->chk_aca_cliff), TRUE);
     gtk_grid_attach(g_mkt, GTK_WIDGET(priv->chk_aca_cliff), 0, r3++, 2, 1);
+    priv->spin_aca_hh_size = add_spin_row(g_mkt, r3, _("ACA Household Size (0=auto)"), 0, 12, 1, 0);
+    priv->chk_early_penalty = GTK_CHECK_BUTTON(gtk_check_button_new_with_label(_("Model 10% Pre-59.5 Early Penalty")));
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(priv->chk_early_penalty), TRUE);
+    gtk_grid_attach(g_mkt, GTK_WIDGET(priv->chk_early_penalty), 0, r3++, 2, 1);
+    priv->chk_rule_of_55 = GTK_CHECK_BUTTON(gtk_check_button_new_with_label(_("Primary Rule of 55 Exempt (>=55)")));
+    gtk_grid_attach(g_mkt, GTK_WIDGET(priv->chk_rule_of_55), 0, r3++, 2, 1);
+    priv->chk_sp_rule_of_55 = GTK_CHECK_BUTTON(gtk_check_button_new_with_label(_("Spouse Rule of 55 Exempt (>=55)")));
+    gtk_grid_attach(g_mkt, GTK_WIDGET(priv->chk_sp_rule_of_55), 0, r3++, 2, 1);
+
 
     priv->chk_reinvest_rmd = GTK_CHECK_BUTTON(gtk_check_button_new_with_label(_("Re-invest RMD Surplus in Taxable")));
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(priv->chk_reinvest_rmd), TRUE);
@@ -4100,7 +4392,8 @@ gnc_plugin_page_retirement_create_widget(GncPluginPage* plugin_page)
         gtk_style_context_add_class(gtk_widget_get_style_context(ev_hdr), "gnc-class-strong");
         gtk_box_pack_start(GTK_BOX(ph_box), ev_hdr, FALSE, FALSE, 4);
 
-        priv->event_store = gtk_list_store_new(4, G_TYPE_INT, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING);
+        priv->event_store = gtk_list_store_new(5, G_TYPE_INT, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_INT);
+
         GtkWidget* ev_tv = gtk_tree_view_new_with_model(GTK_TREE_MODEL(priv->event_store));
         priv->event_tv = GTK_TREE_VIEW(ev_tv);
         gtk_tree_sortable_set_sort_func(GTK_TREE_SORTABLE(priv->event_store), 2,
@@ -4250,7 +4543,8 @@ gnc_plugin_page_retirement_create_widget(GncPluginPage* plugin_page)
 
     // Tab 4: Account Mapping (filterable, with Include checkbox & bulk selection)
     priv->acct_store = gtk_list_store_new(NUM_ACCT_COLS,
-        G_TYPE_BOOLEAN, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_INT, G_TYPE_INT);
+        G_TYPE_BOOLEAN, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_INT, G_TYPE_INT, G_TYPE_STRING);
+
     priv->acct_filter = GTK_TREE_MODEL_FILTER(
         gtk_tree_model_filter_new(GTK_TREE_MODEL(priv->acct_store), nullptr));
     gtk_tree_model_filter_set_visible_func(priv->acct_filter, acct_filter_visible_func, priv, nullptr);
@@ -4329,6 +4623,24 @@ gnc_plugin_page_retirement_create_widget(GncPluginPage* plugin_page)
         _("Tax Bucket (Click to Override)"), combo_rend, "text", ACCT_COL_BUCKET_STR, nullptr);
     gtk_tree_view_column_set_sort_column_id(bkt_col, ACCT_COL_BUCKET_STR);
     gtk_tree_view_append_column(GTK_TREE_VIEW(acct_tv), bkt_col);
+
+    GtkListStore* owner_model = gtk_list_store_new(1, G_TYPE_STRING);
+    for (const char* lbl : {"Primary", "Spouse"})
+    {
+        GtkTreeIter it;
+        gtk_list_store_append(owner_model, &it);
+        gtk_list_store_set(owner_model, &it, 0, lbl, -1);
+    }
+    GtkCellRenderer* owner_rend = gtk_cell_renderer_combo_new();
+    g_object_set(owner_rend, "model", owner_model, "text-column", 0,
+                 "editable", TRUE, "has-entry", FALSE, nullptr);
+    g_object_unref(owner_model);
+    g_signal_connect(owner_rend, "edited", G_CALLBACK(on_owner_edited), priv);
+    GtkTreeViewColumn* owner_col = gtk_tree_view_column_new_with_attributes(
+        _("Owner"), owner_rend, "text", ACCT_COL_OWNER_STR, nullptr);
+    gtk_tree_view_column_set_sort_column_id(owner_col, ACCT_COL_OWNER_STR);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(acct_tv), owner_col);
+
 
     GtkWidget* acct_scroll = gtk_scrolled_window_new(nullptr, nullptr);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(acct_scroll),
@@ -4701,12 +5013,25 @@ gnc_plugin_page_retirement_destroy_widget(GncPluginPage* plugin_page)
         g_object_unref(priv->sens_store);
         g_object_unref(priv->hist_store);
         g_object_unref(priv->ss_be_store);
+        if (priv->plan_cancel)
+        {
+            g_cancellable_cancel(priv->plan_cancel);
+            g_object_unref(priv->plan_cancel);
+            priv->plan_cancel = nullptr;
+        }
         if (priv->ai_cancel)
         {
             g_cancellable_cancel(priv->ai_cancel);
             g_object_unref(priv->ai_cancel);
             priv->ai_cancel = nullptr;
         }
+        if (priv->ai_models_cancel)
+        {
+            g_cancellable_cancel(priv->ai_models_cancel);
+            g_object_unref(priv->ai_models_cancel);
+            priv->ai_models_cancel = nullptr;
+        }
+
         if (priv->soup_session)
             g_object_unref(priv->soup_session);
         priv->soup_session = nullptr;

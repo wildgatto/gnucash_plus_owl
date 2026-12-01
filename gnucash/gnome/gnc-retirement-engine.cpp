@@ -65,47 +65,49 @@ struct TaxBracket
     double rate;
 };
 
-// 2025/2026 Federal ordinary income brackets (base-year dollars, inflation-indexed)
+// 2026 Federal ordinary income brackets (Rev. Proc. 2025-32, inflation-indexed)
 constexpr std::array<TaxBracket, 7> kSingleOrdinary {{
-    {  11925.0, 0.10 },
-    {  48475.0, 0.12 },
-    { 103350.0, 0.22 },
-    { 197300.0, 0.24 },
-    { 250525.0, 0.32 },
-    { 626350.0, 0.35 },
+    { 12400.0, 0.10 },
+    { 50400.0, 0.12 },
+    { 105700.0, 0.22 },
+    { 201775.0, 0.24 },
+    { 256225.0, 0.32 },
+    { 640600.0, 0.35 },
     { std::numeric_limits<double>::infinity(), 0.37 }
 }};
 
 constexpr std::array<TaxBracket, 7> kMfjOrdinary {{
-    {  23850.0, 0.10 },
-    {  96950.0, 0.12 },
-    { 206700.0, 0.22 },
-    { 394600.0, 0.24 },
-    { 501050.0, 0.32 },
-    { 751600.0, 0.35 },
+    { 24800.0, 0.10 },
+    { 100800.0, 0.12 },
+    { 211400.0, 0.22 },
+    { 403550.0, 0.24 },
+    { 512450.0, 0.32 },
+    { 768700.0, 0.35 },
     { std::numeric_limits<double>::infinity(), 0.37 }
 }};
 
-// 2025/2026 LTCG brackets
+// 2026 LTCG brackets
 constexpr std::array<TaxBracket, 3> kSingleLtcg {{
-    {  48350.0, 0.00 },
-    { 533400.0, 0.15 },
+    { 49450.0, 0.00 },
+    { 545500.0, 0.15 },
     { std::numeric_limits<double>::infinity(), 0.20 }
 }};
 
 constexpr std::array<TaxBracket, 3> kMfjLtcg {{
-    {  96700.0, 0.00 },
-    { 600050.0, 0.15 },
+    { 98900.0, 0.00 },
+    { 613700.0, 0.15 },
     { std::numeric_limits<double>::infinity(), 0.20 }
 }};
 
-double standard_deduction(FilingStatus status, int age, double inf_factor)
+double standard_deduction(FilingStatus status, int seniors_65_plus, double inf_factor)
 {
-    double base = (status == FilingStatus::MarriedFilingJointly) ? 30000.0 : 15000.0;
-    if (age >= 65)
-        base += (status == FilingStatus::MarriedFilingJointly) ? 3200.0 : 2000.0;
+    const bool mfj = (status == FilingStatus::MarriedFilingJointly);
+    double base = mfj ? 32200.0 : 16100.0;
+    const int n_seniors = std::clamp(seniors_65_plus, 0, mfj ? 2 : 1);
+    base += n_seniors * (mfj ? 1650.0 : 2050.0);
     return base * inf_factor;
 }
+
 
 double bracket_ceiling_taxable(FilingStatus status, double target_rate, double inf_factor)
 {
@@ -173,25 +175,27 @@ double compute_niit(double magi, double investment_income,
     return 0.038 * std::min(investment_income, magi - threshold);
 }
 
-// Approximate annual Medicare Part B + D IRMAA surcharge per person (x2 for MFJ)
-double compute_irmaa(double magi, FilingStatus status, int age, double inf_factor)
+// 2026 Medicare Part B + D annual IRMAA surcharge per Medicare-enrolled adult
+double compute_irmaa(double magi, FilingStatus status, int medicare_adults, double inf_factor)
 {
-    if (age < 65)
+    if (medicare_adults <= 0)
         return 0.0;
-    bool mfj = (status == FilingStatus::MarriedFilingJointly);
-    double mult = mfj ? 2.0 : 1.0;
-    double t1 = (mfj ? 212000.0 : 106000.0) * inf_factor;
-    double t2 = (mfj ? 266000.0 : 133000.0) * inf_factor;
-    double t3 = (mfj ? 334000.0 : 167000.0) * inf_factor;
-    double t4 = (mfj ? 400000.0 : 200000.0) * inf_factor;
+    const bool mfj = (status == FilingStatus::MarriedFilingJointly);
+    const double t1 = (mfj ? 218000.0 : 109000.0) * inf_factor;
+    const double t2 = (mfj ? 274000.0 : 137000.0) * inf_factor;
+    const double t3 = (mfj ? 342000.0 : 171000.0) * inf_factor;
+    const double t4 = (mfj ? 410000.0 : 205000.0) * inf_factor;
+    const double t5 = (mfj ? 750000.0 : 500000.0) * inf_factor;
 
     double per_person = 0.0;
-    if (magi > t4)      per_person = 5500.0;
-    else if (magi > t3) per_person = 4000.0;
-    else if (magi > t2) per_person = 2500.0;
-    else if (magi > t1) per_person = 1050.0;
-    return per_person * mult * inf_factor;
+    if (magi > t5)      per_person = 6936.0;
+    else if (magi > t4) per_person = 6355.0;
+    else if (magi > t3) per_person = 4620.0;
+    else if (magi > t2) per_person = 2885.0;
+    else if (magi > t1) per_person = 1148.0;
+    return per_person * static_cast<double>(medicare_adults) * inf_factor;
 }
+
 
 double taxable_ss_portion(double ss_benefit, double other_agi, double cap_gains,
                           FilingStatus status)
@@ -218,12 +222,14 @@ struct TaxBreakdown
     double state = 0.0;
     double irmaa = 0.0;
     double aca = 0.0;
+    double early_penalty = 0.0;
     int marginal_bracket_pct = 10;
     int irmaa_tier = 0;
     bool cliff_warning = false;
     double agi = 0.0;
-    double total() const noexcept { return ordinary + ltcg + niit + state + irmaa + aca; }
+    double total() const noexcept { return ordinary + ltcg + niit + state + irmaa + aca + early_penalty; }
 };
+
 
 int marginal_ordinary_pct(double taxable_ordinary, FilingStatus status, double inf_factor)
 {
@@ -238,21 +244,24 @@ int marginal_ordinary_pct(double taxable_ordinary, FilingStatus status, double i
     return 37;
 }
 
-int irmaa_tier_from_magi(double magi, FilingStatus status, int age, double inf_factor)
+int irmaa_tier_from_magi(double magi, FilingStatus status, int medicare_adults, double inf_factor)
 {
-    if (age < 65)
+    if (medicare_adults <= 0)
         return 0;
-    bool mfj = (status == FilingStatus::MarriedFilingJointly);
-    double t1 = (mfj ? 212000.0 : 106000.0) * inf_factor;
-    double t2 = (mfj ? 266000.0 : 133000.0) * inf_factor;
-    double t3 = (mfj ? 334000.0 : 167000.0) * inf_factor;
-    double t4 = (mfj ? 400000.0 : 200000.0) * inf_factor;
+    const bool mfj = (status == FilingStatus::MarriedFilingJointly);
+    const double t1 = (mfj ? 218000.0 : 109000.0) * inf_factor;
+    const double t2 = (mfj ? 274000.0 : 137000.0) * inf_factor;
+    const double t3 = (mfj ? 342000.0 : 171000.0) * inf_factor;
+    const double t4 = (mfj ? 410000.0 : 205000.0) * inf_factor;
+    const double t5 = (mfj ? 750000.0 : 500000.0) * inf_factor;
+    if (magi > t5) return 5;
     if (magi > t4) return 4;
     if (magi > t3) return 3;
     if (magi > t2) return 2;
     if (magi > t1) return 1;
     return 0;
 }
+
 
 std::pair<double, double> glide_path_return_vol(const PlanInput& input, int age) noexcept
 {
@@ -275,12 +284,15 @@ TaxBreakdown compute_year_taxes(const PlanInput& input,
                                 double ordinary_non_ss, double ss_benefit,
                                 double cap_gains, double retirement_dist,
                                 bool retired, int age, int aca_adults,
+                                int medicare_adults,
                                 double inf_factor,
-                                double irmaa_magi_override = -1.0)
+                                double irmaa_magi_override = -1.0,
+                                int aca_hh_size = 0,
+                                double early_penalty_base = 0.0)
 {
     double ss_taxable = taxable_ss_portion(ss_benefit, ordinary_non_ss, cap_gains, year_status);
     double agi = ordinary_non_ss + ss_taxable + cap_gains;
-    double ded = standard_deduction(year_status, age, inf_factor);
+    double ded = standard_deduction(year_status, medicare_adults, inf_factor);
     double taxable_ord = std::max(0.0, ordinary_non_ss + ss_taxable - ded);
     double leftover_ded = std::max(0.0, ded - (ordinary_non_ss + ss_taxable));
     double taxable_cg = std::max(0.0, cap_gains - leftover_ded);
@@ -293,20 +305,22 @@ TaxBreakdown compute_year_taxes(const PlanInput& input,
     tb.niit = compute_niit(agi, cap_gains, year_status, inf_factor);
     tb.state = compute_state_tax(input.state, ordinary_non_ss, ss_benefit, cap_gains,
                                  retirement_dist, year_status, age, inf_factor);
-    tb.irmaa = compute_irmaa(irmaa_magi, year_status, age, inf_factor);
+    tb.irmaa = compute_irmaa(irmaa_magi, year_status, medicare_adults, inf_factor);
+    tb.early_penalty = (early_penalty_base > 0.0) ? (0.10 * early_penalty_base) : 0.0;
     tb.marginal_bracket_pct = marginal_ordinary_pct(taxable_ord, year_status, inf_factor);
-    tb.irmaa_tier = irmaa_tier_from_magi(irmaa_magi, year_status, age, inf_factor);
+    tb.irmaa_tier = irmaa_tier_from_magi(irmaa_magi, year_status, medicare_adults, inf_factor);
 
     // Check proximity (within $5,000 real) to IRMAA thresholds or 400% FPL ACA cliff
     const double warn_buf = 5000.0 * inf_factor;
-    if (age >= 65)
+    if (medicare_adults > 0)
     {
-        bool mfj = (year_status == FilingStatus::MarriedFilingJointly);
-        const double tiers[4] = {
-            (mfj ? 212000.0 : 106000.0) * inf_factor,
-            (mfj ? 266000.0 : 133000.0) * inf_factor,
-            (mfj ? 334000.0 : 167000.0) * inf_factor,
-            (mfj ? 400000.0 : 200000.0) * inf_factor
+        const bool mfj = (year_status == FilingStatus::MarriedFilingJointly);
+        const double tiers[5] = {
+            (mfj ? 218000.0 : 109000.0) * inf_factor,
+            (mfj ? 274000.0 : 137000.0) * inf_factor,
+            (mfj ? 342000.0 : 171000.0) * inf_factor,
+            (mfj ? 410000.0 : 205000.0) * inf_factor,
+            (mfj ? 750000.0 : 500000.0) * inf_factor
         };
         for (double t : tiers)
         {
@@ -317,18 +331,20 @@ TaxBreakdown compute_year_taxes(const PlanInput& input,
     if (retired && input.enable_aca && aca_adults > 0)
     {
         FilingStatus aca_status = (aca_adults >= 2) ? FilingStatus::MarriedFilingJointly : FilingStatus::Single;
+        const int eff_hh = (aca_hh_size > 0) ? aca_hh_size : aca_adults;
         tb.aca = compute_aca_premium(agi, aca_status, 60,
                                      input.aca_benchmark_premium,
-                                     input.aca_enforce_400_cliff, inf_factor);
+                                     input.aca_enforce_400_cliff, inf_factor, eff_hh);
         if (input.aca_enforce_400_cliff)
         {
-            double fpl400 = 4.0 * (15650.0 + (aca_adults - 1) * 5500.0) * inf_factor;
+            double fpl400 = 4.0 * (15650.0 + std::max(0, eff_hh - 1) * 5500.0) * inf_factor;
             if (agi <= fpl400 && (fpl400 - agi) <= warn_buf)
                 tb.cliff_warning = true;
         }
     }
     return tb;
 }
+
 
 double roth_conversion_target_rate(WithdrawalStrategy s) noexcept
 {
@@ -354,7 +370,8 @@ PlanResult simulate_with_returns(const PlanInput& input,
                                  int ss_claim_age,
                                  int spouse_ss_claim_age,
                                  double annual_spending_real,
-                                 const std::vector<double>& annual_returns)
+                                 const std::vector<double>& annual_returns,
+                                 const std::vector<double>& annual_inflations = {})
 {
     PlanResult res;
     res.chosen_strategy = strategy;
@@ -370,8 +387,11 @@ PlanResult simulate_with_returns(const PlanInput& input,
         ? std::clamp(input.initial_balances.taxable_basis, 0.0, bal_tax)
         : bal_tax * std::clamp(input.taxable_basis_pct, 0.0, 1.0);
     double bal_def = std::max(0.0, input.initial_balances.tax_deferred);
+    double bal_def_sp = input.has_spouse ? std::max(0.0, input.initial_balances.spouse_tax_deferred) : 0.0;
+    const bool split_def_owners = input.has_spouse && (input.initial_balances.spouse_tax_deferred > 0.0);
     double bal_roth = std::max(0.0, input.initial_balances.tax_free);
     double bal_hsa = std::max(0.0, input.initial_balances.hsa);
+
 
     // Resolve effective per-bucket returns (0 -> inherit nominal_return)
     auto effective_ret = [&](double bucket_rate, double year_ret) -> double {
@@ -390,6 +410,7 @@ PlanResult simulate_with_returns(const PlanInput& input,
     double guardrail_mult = 1.0;
     std::vector<double> agi_history;
     agi_history.reserve(static_cast<size_t>(n_years));
+    double cum_inf = 1.0;
 
     for (int i = 0; i < n_years; ++i)
     {
@@ -398,17 +419,34 @@ PlanResult simulate_with_returns(const PlanInput& input,
         const bool p_alive = (age <= input.horizon_age);
         const bool s_alive = input.has_spouse && (sp_age <= input.spouse_horizon_age);
         const int year = input.start_year + i;
-        const double inf = std::pow(1.0 + input.inflation, i);
+        if (i > 0)
+        {
+            const double yr_inf = (static_cast<size_t>(i - 1) < annual_inflations.size())
+                ? annual_inflations[static_cast<size_t>(i - 1)]
+                : input.inflation;
+            cum_inf *= (1.0 + yr_inf);
+        }
+        const double inf = cum_inf;
         const bool retired = (!p_alive || age >= input.retirement_age);
         const double ret = (i < static_cast<int>(annual_returns.size()))
-                           ? annual_returns[static_cast<size_t>(i)]
-                           : input.nominal_return;
+            ? annual_returns[static_cast<size_t>(i)]
+            : input.nominal_return;
 
         const FilingStatus year_status = (p_alive && s_alive)
             ? input.filing_status
             : (input.has_spouse ? FilingStatus::Single : input.filing_status);
         const int tax_age = std::max(p_alive ? age : 0, s_alive ? sp_age : 0);
         const int aca_adults = (p_alive && age < 65 ? 1 : 0) + (s_alive && sp_age < 65 ? 1 : 0);
+        const int alive_adults = (p_alive ? 1 : 0) + (s_alive ? 1 : 0);
+        const int aca_hh_size = (input.aca_household_size > 0)
+            ? std::max(alive_adults, input.aca_household_size)
+            : alive_adults;
+        const int medicare_adults = input.has_spouse
+            ? ((p_alive && age >= 65 ? 1 : 0) + (s_alive && sp_age >= 65 ? 1 : 0))
+            : ((p_alive && age >= 65)
+                   ? (year_status == FilingStatus::MarriedFilingJointly ? 2 : 1)
+                   : 0);
+
 
         YearProjection yp;
         yp.year = year;
@@ -434,10 +472,14 @@ PlanResult simulate_with_returns(const PlanInput& input,
         {
             double sc_def = input.spouse_contrib_tax_deferred * inf;
             double sc_roth = input.spouse_contrib_tax_free * inf;
-            bal_def += sc_def;
+            if (split_def_owners)
+                bal_def_sp += sc_def;
+            else
+                bal_def += sc_def;
             bal_roth += sc_roth;
             c_total += sc_def + sc_roth;
         }
+
         yp.contributions = c_total;
 
         // 2. Fixed income: Social Security (with survivor benefit) & Pension(s)
@@ -471,7 +513,32 @@ PlanResult simulate_with_returns(const PlanInput& input,
 
         // 3. Required Minimum Distribution (RMD)
         double rmd = 0.0;
-        if (bal_def > 0.0)
+        double rmd_p = 0.0;
+        double rmd_s = 0.0;
+        if (split_def_owners)
+        {
+            if (p_alive && bal_def > 0.0 && age >= input.rmd_start_age)
+                rmd_p = std::min(bal_def, bal_def / rmd_divisor(age));
+            if (s_alive && bal_def_sp > 0.0 && sp_age >= input.spouse_rmd_start_age)
+                rmd_s = std::min(bal_def_sp, bal_def_sp / rmd_divisor(sp_age));
+            // Surviving spouse inherits deceased spouse's pre-tax IRA
+            if (!p_alive && s_alive && bal_def > 0.0)
+            {
+                bal_def_sp += bal_def;
+                bal_def = 0.0;
+                if (sp_age >= input.spouse_rmd_start_age)
+                    rmd_s = std::min(bal_def_sp, bal_def_sp / rmd_divisor(sp_age));
+            }
+            else if (!s_alive && p_alive && bal_def_sp > 0.0)
+            {
+                bal_def += bal_def_sp;
+                bal_def_sp = 0.0;
+                if (age >= input.rmd_start_age)
+                    rmd_p = std::min(bal_def, bal_def / rmd_divisor(age));
+            }
+            rmd = rmd_p + rmd_s;
+        }
+        else if (bal_def > 0.0)
         {
             if (input.has_spouse && p_alive && s_alive)
             {
@@ -489,38 +556,65 @@ PlanResult simulate_with_returns(const PlanInput& input,
                 rmd = bal_def / rmd_divisor(sp_age);
             }
             rmd = std::min(bal_def, rmd);
+            rmd_p = rmd;
         }
         yp.rmd_amount = rmd;
 
         // 4. Withdrawals & Roth Conversions
         double w_tax = 0.0;
+        double w_def_p = rmd_p;
+        double w_def_s = rmd_s;
         double w_def = rmd;
         double w_roth = 0.0;
         double w_hsa = 0.0;
         double roth_conv = 0.0;
-
-        auto gain_ratio = [&]() -> double {
-            if (bal_tax <= 1e-6) return 0.0;
-            return std::clamp((bal_tax - bal_basis) / bal_tax, 0.0, 1.0);
-        };
+        double realized_cg = 0.0;
 
         auto draw_taxable = [&](double gross_needed) -> double {
             double take = std::min(bal_tax, std::max(0.0, gross_needed));
             if (take > 0.0 && bal_tax > 1e-9)
             {
                 double frac = take / bal_tax;
-                bal_basis *= (1.0 - frac);
+                double basis_used = bal_basis * frac;
+                realized_cg += std::max(0.0, take - basis_used);
+                bal_basis -= basis_used;
                 bal_tax -= take;
                 w_tax += take;
             }
             return take;
         };
 
+        const bool p_early_exempt = (age >= 60) || (input.rule_of_55_eligible && age >= 55);
+        const bool s_early_exempt = (sp_age >= 60) || (input.spouse_rule_of_55_eligible && sp_age >= 55);
         auto draw_deferred = [&](double gross_needed) -> double {
-            double avail = std::max(0.0, bal_def - w_def);
-            double take = std::min(avail, std::max(0.0, gross_needed));
-            w_def += take;
-            return take;
+            double rem = std::max(0.0, gross_needed);
+            double took = 0.0;
+            auto take_p = [&]() {
+                double t = std::min(bal_def, rem);
+                bal_def -= t; w_def_p += t; w_def += t; rem -= t; took += t;
+            };
+            auto take_s = [&]() {
+                double t = std::min(bal_def_sp, rem);
+                bal_def_sp -= t; w_def_s += t; w_def += t; rem -= t; took += t;
+            };
+            if (split_def_owners && !p_early_exempt && s_early_exempt)
+            {
+                take_s();
+                if (rem > 0.0) take_p();
+            }
+            else
+            {
+                take_p();
+                if (split_def_owners && rem > 0.0) take_s();
+            }
+            return took;
+        };
+        auto early_penalty_base = [&]() -> double {
+            if (!input.model_early_withdrawal_penalty) return 0.0;
+            double pen = 0.0;
+            if (w_def_p > 0.0 && !p_early_exempt) pen += w_def_p;
+            if (w_def_s > 0.0 && !s_early_exempt) pen += w_def_s;
+            return pen;
         };
 
         auto draw_hsa = [&](double gross_needed) -> double {
@@ -538,7 +632,9 @@ PlanResult simulate_with_returns(const PlanInput& input,
         };
 
         // Apply RMD from tax-deferred first
-        bal_def -= w_def;
+        bal_def -= rmd_p;
+        bal_def_sp -= rmd_s;
+
 
         // 3b. One-time lump-sum events at this age
         for (const auto& ev : input.events)
@@ -617,8 +713,11 @@ PlanResult simulate_with_returns(const PlanInput& input,
             for (int iter = 0; iter < 6; ++iter)
             {
                 double ord_inc = pension + tips + bridge + w_def + roth_conv;
-                double cg = w_tax * gain_ratio();
-                TaxBreakdown tb = compute_year_taxes(input, year_status, ord_inc, ss, cg, ord_inc, true, tax_age, aca_adults, inf, irmaa_lookback);
+                double ret_dist = pension + w_def + roth_conv;
+                TaxBreakdown tb = compute_year_taxes(
+                    input, year_status, ord_inc, ss, realized_cg, ret_dist,
+                    true, tax_age, aca_adults, medicare_adults, inf,
+                    irmaa_lookback, aca_hh_size, early_penalty_base());
                 double event_outflow = std::max(0.0, -yp.lump_sum_net);
                 double current_net = ss + pension + tips + bridge + w_tax + w_def + w_hsa + w_roth - event_outflow - tb.total();
                 double gap = target_net - current_net;
@@ -629,12 +728,7 @@ PlanResult simulate_with_returns(const PlanInput& input,
                 double rem = gap * 1.12;
                 if (strategy == WithdrawalStrategy::TaxDeferredFirst)
                 {
-                    // Take from tax-deferred (excluding already-taken w_def)
-                    double take_d = std::min(bal_def, rem);
-                    bal_def -= take_d;
-                    w_def += take_d;
-                    rem -= take_d;
-
+                    rem -= draw_deferred(rem);
                     if (rem > 0.0) rem -= draw_taxable(rem);
                     if (rem > 0.0) rem -= draw_hsa(rem);
                     if (rem > 0.0) rem -= draw_roth(rem);
@@ -643,54 +737,57 @@ PlanResult simulate_with_returns(const PlanInput& input,
                 {
                     // StandardTaxableFirst or RothBracketFill*
                     rem -= draw_taxable(rem);
-                    if (rem > 0.0)
-                    {
-                        double take_d = std::min(bal_def, rem);
-                        bal_def -= take_d;
-                        w_def += take_d;
-                        rem -= take_d;
-                    }
+                    if (rem > 0.0) rem -= draw_deferred(rem);
                     if (rem > 0.0) rem -= draw_hsa(rem);
                     if (rem > 0.0) rem -= draw_roth(rem);
                 }
             }
-            (void)draw_deferred; // helper kept for clarity
 
             // Roth conversion to fill target bracket (if strategy requests it and funds exist)
             double conv_rate = roth_conversion_target_rate(strategy);
-            if (conv_rate > 0.0 && bal_def > 0.0)
+            double total_def_avail = bal_def + bal_def_sp;
+            if (conv_rate > 0.0 && total_def_avail > 0.0)
             {
-                double ded = standard_deduction(year_status, tax_age, inf);
+                const double base_ord = pension + tips + bridge + w_def;
+                const double base_ret_dist = pension + w_def;
+                double ded = standard_deduction(year_status, medicare_adults, inf);
                 double ceiling = bracket_ceiling_taxable(year_status, conv_rate, inf);
-                double ss_tax = taxable_ss_portion(ss, pension + w_def, w_tax * gain_ratio(),
-                                                   year_status);
-                double current_taxable_ord = std::max(0.0, pension + w_def + ss_tax - ded);
+                double ss_tax = taxable_ss_portion(ss, base_ord, realized_cg, year_status);
+                double current_taxable_ord = std::max(0.0, base_ord + ss_tax - ded);
                 double headroom = std::max(0.0, ceiling - current_taxable_ord);
-                double conv = std::min(bal_def, headroom);
+                double conv = std::min(total_def_avail, headroom);
 
                 // Pay conversion tax from taxable if available, otherwise cap conversion
                 if (conv > 0.0)
                 {
                     TaxBreakdown tb_before = compute_year_taxes(
-                        input, year_status, pension + w_def, ss, w_tax * gain_ratio(), pension + w_def, true, tax_age, aca_adults, inf);
+                        input, year_status, base_ord, ss, realized_cg, base_ret_dist,
+                        true, tax_age, aca_adults, medicare_adults, inf,
+                        irmaa_lookback, aca_hh_size, early_penalty_base());
                     TaxBreakdown tb_after = compute_year_taxes(
-                        input, year_status, pension + w_def + conv, ss, w_tax * gain_ratio(), pension + w_def + conv, true, tax_age, aca_adults, inf);
+                        input, year_status, base_ord + conv, ss, realized_cg, base_ret_dist + conv,
+                        true, tax_age, aca_adults, medicare_adults, inf,
+                        irmaa_lookback, aca_hh_size, early_penalty_base());
                     double extra_tax = std::max(0.0, tb_after.total() - tb_before.total());
+                    auto apply_conv = [&](double amount) {
+                        double from_p = std::min(bal_def, amount);
+                        bal_def -= from_p;
+                        double from_s = std::min(bal_def_sp, amount - from_p);
+                        bal_def_sp -= from_s;
+                        bal_roth += (from_p + from_s);
+                        roth_conv = from_p + from_s;
+                    };
                     if (extra_tax <= bal_tax)
                     {
                         draw_taxable(extra_tax);
-                        bal_def -= conv;
-                        bal_roth += conv;
-                        roth_conv = conv;
+                        apply_conv(conv);
                     }
                     else if (bal_tax > 0.0)
                     {
                         // Scale conversion so taxable can cover the tax
                         double scale = bal_tax / extra_tax;
                         double scaled_conv = conv * scale * 0.95;
-                        bal_def -= scaled_conv;
-                        bal_roth += scaled_conv;
-                        roth_conv = scaled_conv;
+                        apply_conv(scaled_conv);
                         draw_taxable(bal_tax);
                     }
                 }
@@ -698,9 +795,12 @@ PlanResult simulate_with_returns(const PlanInput& input,
         }
 
         // Compute final taxes for the year
-        double cap_gains = w_tax * gain_ratio();
         double ord_inc = pension + tips + bridge + w_def + roth_conv;
-        TaxBreakdown tb = compute_year_taxes(input, year_status, ord_inc, ss, cap_gains, ord_inc, retired, tax_age, aca_adults, inf, irmaa_lookback);
+        double ret_dist = pension + w_def + roth_conv;
+        TaxBreakdown tb = compute_year_taxes(
+            input, year_status, ord_inc, ss, realized_cg, ret_dist,
+            retired, tax_age, aca_adults, medicare_adults, inf,
+            irmaa_lookback, aca_hh_size, early_penalty_base());
         agi_history.push_back(tb.agi);
 
         // Exclude one-time lump-sum expense outflows from regular spending / RMD surplus
@@ -717,29 +817,31 @@ PlanResult simulate_with_returns(const PlanInput& input,
         }
         double net_spend_real = net_spend / inf;
 
-        if (retired && net_spend_real + 1.0 < annual_spending_real * spend_mult)
+        if (retired && net_spend + 1.0 < target_net_spend)
         {
             yp.shortfall = true;
             any_shortfall = true;
         }
         if (retired && spend_mult > 0.0)
-            min_spending_real = std::min(min_spending_real, net_spend_real / spend_mult);
+        {
+            double core_spend_real = std::max(0.0, (net_spend - debt_nom - ltc_nom) / inf);
+            min_spending_real = std::min(min_spending_real, core_spend_real / spend_mult);
+        }
 
         // 5. Apply market return to remaining end-of-year balances (per-bucket rates)
-        bal_tax  *= (1.0 + effective_ret(input.return_taxable,      ret));
-        bal_def  *= (1.0 + effective_ret(input.return_tax_deferred, ret));
-        bal_roth *= (1.0 + effective_ret(input.return_tax_free,     ret));
-        bal_hsa  *= (1.0 + effective_ret(input.return_hsa,          ret));
-        // Grow basis at the same rate as the taxable bucket (maintains gain ratio)
-        if (bal_tax > 1e-9)
-            bal_basis *= (1.0 + effective_ret(input.return_taxable, ret));
+        // Note: bal_basis is intentionally NOT compounded with market appreciation.
+        bal_tax *= (1.0 + effective_ret(input.return_taxable, ret));
+        bal_def *= (1.0 + effective_ret(input.return_tax_deferred, ret));
+        bal_def_sp *= (1.0 + effective_ret(input.return_tax_deferred, ret));
+        bal_roth *= (1.0 + effective_ret(input.return_tax_free, ret));
+        bal_hsa *= (1.0 + effective_ret(input.return_hsa, ret));
 
-        double total_nom = bal_tax + bal_def + bal_roth + bal_hsa;
+        double total_nom = bal_tax + bal_def + bal_def_sp + bal_roth + bal_hsa;
         double total_real = total_nom / inf;
         cum_taxes_real += tb.total() / inf;
 
         yp.end_taxable = bal_tax;
-        yp.end_tax_deferred = bal_def;
+        yp.end_tax_deferred = bal_def + bal_def_sp;
         yp.end_tax_free = bal_roth;
         yp.end_hsa = bal_hsa;
         yp.end_total_nominal = total_nom;
@@ -757,7 +859,9 @@ PlanResult simulate_with_returns(const PlanInput& input,
         yp.state_tax = tb.state;
         yp.irmaa_surcharge = tb.irmaa;
         yp.aca_premium = tb.aca;
+        yp.early_withdrawal_penalty = tb.early_penalty;
         yp.total_tax = tb.total();
+
         yp.marginal_bracket_pct = tb.marginal_bracket_pct;
         yp.irmaa_tier = tb.irmaa_tier;
         yp.cliff_warning = tb.cliff_warning;
@@ -768,10 +872,11 @@ PlanResult simulate_with_returns(const PlanInput& input,
         res.schedule.push_back(yp);
     }
 
-    const double last_inf = std::pow(1.0 + input.inflation, std::max(0, n_years - 1));
+    const double last_inf = cum_inf;
     // After-tax bequest using configurable heir marginal tax rate on tax-deferred balances
     const double heir_keep = 1.0 - std::clamp(input.heir_tax_rate, 0.0, 0.60);
-    double after_tax_bequest_nom = bal_tax + bal_roth + bal_hsa * 0.85 + bal_def * heir_keep;
+    double after_tax_bequest_nom = bal_tax + bal_roth + bal_hsa * 0.85 + (bal_def + bal_def_sp) * heir_keep;
+
     res.final_bequest_real = after_tax_bequest_nom / last_inf;
     res.lifetime_taxes_real = cum_taxes_real;
     res.sustainable_spending_real = std::isfinite(min_spending_real)
@@ -981,6 +1086,11 @@ std::vector<StressScenarioResult> run_sequence_stress_tests(
     std::vector<StressScenarioResult> out;
     // 1. Baseline expected return
     std::vector<double> r_base(static_cast<size_t>(n_years), input.nominal_return);
+    if (input.enable_glide_path)
+    {
+        for (int i = 0; i < n_years; ++i)
+            r_base[static_cast<size_t>(i)] = glide_path_return_vol(input, input.current_age + i).first;
+    }
     out.push_back(eval("Baseline (Expected Return)", input, r_base));
 
     // 2. Early Retirement Crash (-25% Yr 1, -10% Yr 2)
@@ -999,8 +1109,11 @@ std::vector<StressScenarioResult> run_sequence_stress_tests(
     PlanInput stag = input;
     stag.inflation = std::min(0.15, input.inflation + 0.02);
     stag.nominal_return = std::max(0.0, input.nominal_return - 0.015);
-    std::vector<double> r_stag(static_cast<size_t>(n_years), stag.nominal_return);
+    std::vector<double> r_stag = r_base;
+    for (double& r : r_stag)
+        r = std::max(0.0, r - 0.015);
     out.push_back(eval("Stagflation (+2% Inflation, -1.5% Return)", stag, r_stag));
+
 
     return out;
 }
@@ -1049,56 +1162,58 @@ HistoricalSummary run_historical_backtests(
     double annual_spending_real,
     int spouse_ss_claim_age)
 {
-    // Historical US S&P 500 & 10-Yr Treasury total returns (1928-2024, 97 years)
-    struct HistYear { int yr; double eq; double bd; };
+    // Historical US S&P 500, 10-Yr Treasury total returns, and CPI-U inflation (1928-2024, 97 years)
+    struct HistYear { int yr; double eq; double bd; double cpi; };
     static constexpr HistYear kHist[] = {
-        {1928,  0.438,  0.008}, {1929, -0.083,  0.042}, {1930, -0.251,  0.045}, {1931, -0.438, -0.026},
-        {1932, -0.086,  0.088}, {1933,  0.500,  0.019}, {1934, -0.012,  0.080}, {1935,  0.467,  0.045},
-        {1936,  0.319,  0.050}, {1937, -0.353,  0.014}, {1938,  0.293,  0.042}, {1939, -0.011,  0.044},
-        {1940, -0.107,  0.054}, {1941, -0.128, -0.020}, {1942,  0.192,  0.023}, {1943,  0.251,  0.025},
-        {1944,  0.190,  0.026}, {1945,  0.358,  0.038}, {1946, -0.084,  0.031}, {1947,  0.052,  0.009},
-        {1948,  0.057,  0.020}, {1949,  0.183,  0.047}, {1950,  0.308,  0.004}, {1951,  0.237, -0.003},
-        {1952,  0.182,  0.023}, {1953, -0.012,  0.041}, {1954,  0.526,  0.033}, {1955,  0.326, -0.013},
-        {1956,  0.074, -0.023}, {1957, -0.105,  0.068}, {1958,  0.437, -0.021}, {1959,  0.121, -0.026},
-        {1960,  0.003,  0.116}, {1961,  0.266,  0.021}, {1962, -0.088,  0.057}, {1963,  0.226,  0.017},
-        {1964,  0.164,  0.037}, {1965,  0.124,  0.007}, {1966, -0.100,  0.029}, {1967,  0.238, -0.016},
-        {1968,  0.108,  0.033}, {1969, -0.082, -0.050}, {1970,  0.036,  0.168}, {1971,  0.142,  0.098},
-        {1972,  0.188,  0.028}, {1973, -0.143,  0.037}, {1974, -0.259,  0.020}, {1975,  0.370,  0.036},
-        {1976,  0.238,  0.160}, {1977, -0.070,  0.013}, {1978,  0.065, -0.008}, {1979,  0.185,  0.007},
-        {1980,  0.317, -0.030}, {1981, -0.047,  0.082}, {1982,  0.204,  0.328}, {1983,  0.223,  0.032},
-        {1984,  0.061,  0.137}, {1985,  0.312,  0.257}, {1986,  0.185,  0.243}, {1987,  0.058, -0.050},
-        {1988,  0.165,  0.082}, {1989,  0.315,  0.177}, {1990, -0.031,  0.062}, {1991,  0.302,  0.150},
-        {1992,  0.075,  0.094}, {1993,  0.100,  0.142}, {1994,  0.013, -0.080}, {1995,  0.372,  0.235},
-        {1996,  0.227,  0.014}, {1997,  0.331,  0.099}, {1998,  0.283,  0.149}, {1999,  0.209, -0.083},
-        {2000, -0.090,  0.167}, {2001, -0.119,  0.056}, {2002, -0.220,  0.151}, {2003,  0.284,  0.004},
-        {2004,  0.107,  0.045}, {2005,  0.048,  0.029}, {2006,  0.156,  0.020}, {2007,  0.055,  0.102},
-        {2008, -0.366,  0.201}, {2009,  0.259, -0.111}, {2010,  0.148,  0.085}, {2011,  0.021,  0.160},
-        {2012,  0.159,  0.030}, {2013,  0.321, -0.091}, {2014,  0.135,  0.107}, {2015,  0.014,  0.013},
-        {2016,  0.118,  0.007}, {2017,  0.216,  0.028}, {2018, -0.042, -0.000}, {2019,  0.312,  0.096},
-        {2020,  0.180,  0.113}, {2021,  0.285, -0.044}, {2022, -0.180, -0.178}, {2023,  0.261,  0.039},
-        {2024,  0.249,  0.015}
+        {1928,  0.438,  0.008, -0.012}, {1929, -0.083,  0.042,  0.006}, {1930, -0.251,  0.045, -0.064}, {1931, -0.438, -0.026, -0.093},
+        {1932, -0.086,  0.088, -0.103}, {1933,  0.500,  0.019,  0.008}, {1934, -0.012,  0.080,  0.015}, {1935,  0.467,  0.045,  0.030},
+        {1936,  0.319,  0.050,  0.014}, {1937, -0.353,  0.014,  0.029}, {1938,  0.293,  0.042, -0.028}, {1939, -0.011,  0.044,  0.000},
+        {1940, -0.107,  0.054,  0.007}, {1941, -0.128, -0.020,  0.099}, {1942,  0.192,  0.023,  0.090}, {1943,  0.251,  0.025,  0.030},
+        {1944,  0.190,  0.026,  0.023}, {1945,  0.358,  0.038,  0.022}, {1946, -0.084,  0.031,  0.181}, {1947,  0.052,  0.009,  0.088},
+        {1948,  0.057,  0.020,  0.030}, {1949,  0.183,  0.047, -0.021}, {1950,  0.308,  0.004,  0.059}, {1951,  0.237, -0.003,  0.060},
+        {1952,  0.182,  0.023,  0.008}, {1953, -0.012,  0.041,  0.007}, {1954,  0.526,  0.033, -0.007}, {1955,  0.326, -0.013,  0.004},
+        {1956,  0.074, -0.023,  0.030}, {1957, -0.105,  0.068,  0.029}, {1958,  0.437, -0.021,  0.018}, {1959,  0.121, -0.026,  0.017},
+        {1960,  0.003,  0.116,  0.014}, {1961,  0.266,  0.021,  0.007}, {1962, -0.088,  0.057,  0.013}, {1963,  0.226,  0.017,  0.016},
+        {1964,  0.164,  0.037,  0.010}, {1965,  0.124,  0.007,  0.019}, {1966, -0.100,  0.029,  0.035}, {1967,  0.238, -0.016,  0.030},
+        {1968,  0.108,  0.033,  0.047}, {1969, -0.082, -0.050,  0.062}, {1970,  0.036,  0.168,  0.056}, {1971,  0.142,  0.098,  0.033},
+        {1972,  0.188,  0.028,  0.034}, {1973, -0.143,  0.037,  0.087}, {1974, -0.259,  0.020,  0.123}, {1975,  0.370,  0.036,  0.069},
+        {1976,  0.238,  0.160,  0.049}, {1977, -0.070,  0.013,  0.067}, {1978,  0.065, -0.008,  0.090}, {1979,  0.185,  0.007,  0.133},
+        {1980,  0.317, -0.030,  0.125}, {1981, -0.047,  0.082,  0.089}, {1982,  0.204,  0.328,  0.038}, {1983,  0.223,  0.032,  0.038},
+        {1984,  0.061,  0.137,  0.039}, {1985,  0.312,  0.257,  0.038}, {1986,  0.185,  0.243,  0.011}, {1987,  0.058, -0.050,  0.044},
+        {1988,  0.165,  0.082,  0.044}, {1989,  0.315,  0.177,  0.046}, {1990, -0.031,  0.062,  0.061}, {1991,  0.302,  0.150,  0.031},
+        {1992,  0.075,  0.094,  0.029}, {1993,  0.100,  0.142,  0.027}, {1994,  0.013, -0.080,  0.027}, {1995,  0.372,  0.235,  0.025},
+        {1996,  0.227,  0.014,  0.033}, {1997,  0.331,  0.099,  0.017}, {1998,  0.283,  0.149,  0.016}, {1999,  0.209, -0.083,  0.027},
+        {2000, -0.090,  0.167,  0.034}, {2001, -0.119,  0.056,  0.016}, {2002, -0.220,  0.151,  0.024}, {2003,  0.284,  0.004,  0.019},
+        {2004,  0.107,  0.045,  0.033}, {2005,  0.048,  0.029,  0.034}, {2006,  0.156,  0.020,  0.025}, {2007,  0.055,  0.102,  0.041},
+        {2008, -0.366,  0.201,  0.001}, {2009,  0.259, -0.111,  0.027}, {2010,  0.148,  0.085,  0.015}, {2011,  0.021,  0.160,  0.030},
+        {2012,  0.159,  0.030,  0.017}, {2013,  0.321, -0.091,  0.015}, {2014,  0.135,  0.107,  0.008}, {2015,  0.014,  0.013,  0.007},
+        {2016,  0.118,  0.007,  0.021}, {2017,  0.216,  0.028,  0.021}, {2018, -0.042, -0.000,  0.019}, {2019,  0.312,  0.096,  0.023},
+        {2020,  0.180,  0.113,  0.014}, {2021,  0.285, -0.044,  0.070}, {2022, -0.180, -0.178,  0.065}, {2023,  0.261,  0.039,  0.034},
+        {2024,  0.249,  0.015,  0.029}
     };
     static constexpr int kHistCount = static_cast<int>(sizeof(kHist) / sizeof(kHist[0]));
     const int sp_ss = (spouse_ss_claim_age >= 62 && spouse_ss_claim_age <= 70)
-                      ? spouse_ss_claim_age : input.spouse_ss_claim_age;
+        ? spouse_ss_claim_age : input.spouse_ss_claim_age;
     const int n_years = plan_num_years(input);
     const int ret_idx = std::clamp(input.retirement_age - input.current_age, 0, std::max(0, n_years - 1));
 
     auto run_from_start = [&](const char* label, int start_idx) -> HistoricalBacktestResult {
         std::vector<double> rets(static_cast<size_t>(n_years));
+        std::vector<double> infs(static_cast<size_t>(n_years));
         for (int i = 0; i < n_years; ++i)
         {
             double eq_wt = input.enable_glide_path
                 ? std::clamp(((input.current_age + i < input.retirement_age)
                               ? input.equity_pct_pre_ret : input.equity_pct_in_ret) / 100.0, 0.0, 1.0)
                 : 0.60;
-            // Align retirement year to start_idx for crisis stress, or chronological from start_idx
-            int hidx = (start_idx + std::max(0, i - ret_idx)) % kHistCount;
-            if (i < ret_idx)
-                hidx = (start_idx + i) % kHistCount;
+            // Align retirement year to start_idx; count backward cleanly for pre-retirement years
+            int offset = i - ret_idx;
+            int hidx = ((start_idx + offset) % kHistCount + kHistCount) % kHistCount;
             rets[static_cast<size_t>(i)] = eq_wt * kHist[hidx].eq + (1.0 - eq_wt) * kHist[hidx].bd;
+            infs[static_cast<size_t>(i)] = kHist[hidx].cpi;
         }
-        PlanResult r = simulate_with_returns(input, strategy, ss_claim_age, sp_ss, annual_spending_real, rets);
+        PlanResult r = simulate_with_returns(input, strategy, ss_claim_age, sp_ss, annual_spending_real, rets, infs);
+
         HistoricalBacktestResult hr;
         hr.name = label;
         hr.start_year = kHist[start_idx % kHistCount].yr;
@@ -1410,15 +1525,18 @@ double compute_aca_premium(double magi,
                            int age,
                            double benchmark_per_adult_real,
                            bool enforce_400_cliff,
-                           double inf_factor) noexcept
+                           double inf_factor,
+                           int household_size_override) noexcept
 {
     if (age >= 65 || benchmark_per_adult_real <= 0.0)
         return 0.0;
 
     const int adults = (status == FilingStatus::MarriedFilingJointly) ? 2 : 1;
+    const int hh_size = (household_size_override > 0) ? household_size_override : adults;
     const double benchmark = benchmark_per_adult_real * adults * inf_factor;
-    const double fpl = (15650.0 + (adults - 1) * 5500.0) * inf_factor;
+    const double fpl = (15650.0 + std::max(0, hh_size - 1) * 5500.0) * inf_factor;
     const double fpl_pct = (fpl > 0.0) ? (magi / fpl) : 10.0;
+
 
     if (fpl_pct <= 1.5)
         return 0.0;
@@ -1533,6 +1651,11 @@ std::string serialize_plan_ini(
     oss << "enable_aca=" << (input.enable_aca ? "true" : "false") << "\n";
     oss << "aca_benchmark_premium=" << input.aca_benchmark_premium << "\n";
     oss << "aca_enforce_400_cliff=" << (input.aca_enforce_400_cliff ? "true" : "false") << "\n";
+    oss << "aca_household_size=" << input.aca_household_size << "\n";
+    oss << "model_early_withdrawal_penalty=" << (input.model_early_withdrawal_penalty ? "true" : "false") << "\n";
+    oss << "rule_of_55_eligible=" << (input.rule_of_55_eligible ? "true" : "false") << "\n";
+    oss << "spouse_rule_of_55_eligible=" << (input.spouse_rule_of_55_eligible ? "true" : "false") << "\n";
+
     oss << "monte_carlo_trials=" << input.monte_carlo_trials << "\n";
     oss << "random_seed=" << input.random_seed << "\n";
     oss << "has_spouse=" << (input.has_spouse ? "true" : "false") << "\n";
@@ -1718,6 +1841,11 @@ bool deserialize_plan_ini(
                 else if (lkey == "enable_aca") { in.enable_aca = parse_bool(val, in.enable_aca); saw_plan_key = true; }
                 else if (lkey == "aca_benchmark_premium") { in.aca_benchmark_premium = std::max(0.0, std::stod(val)); saw_plan_key = true; }
                 else if (lkey == "aca_enforce_400_cliff") { in.aca_enforce_400_cliff = parse_bool(val, in.aca_enforce_400_cliff); saw_plan_key = true; }
+                else if (lkey == "aca_household_size") { in.aca_household_size = std::clamp(std::stoi(val), 0, 12); saw_plan_key = true; }
+                else if (lkey == "model_early_withdrawal_penalty") { in.model_early_withdrawal_penalty = parse_bool(val, in.model_early_withdrawal_penalty); saw_plan_key = true; }
+                else if (lkey == "rule_of_55_eligible") { in.rule_of_55_eligible = parse_bool(val, in.rule_of_55_eligible); saw_plan_key = true; }
+                else if (lkey == "spouse_rule_of_55_eligible") { in.spouse_rule_of_55_eligible = parse_bool(val, in.spouse_rule_of_55_eligible); saw_plan_key = true; }
+
                 else if (lkey == "monte_carlo_trials") { in.monte_carlo_trials = std::clamp(std::stoi(val), 10, 5000); saw_plan_key = true; }
                 else if (lkey == "random_seed") { in.random_seed = static_cast<uint32_t>(std::stoul(val)); saw_plan_key = true; }
                 else if (lkey == "has_spouse") { in.has_spouse = parse_bool(val, in.has_spouse); saw_plan_key = true; }
@@ -2112,12 +2240,43 @@ std::string parse_json_string_at(const std::string& json, size_t qpos)
                         try
                         {
                             unsigned int cp = static_cast<unsigned int>(std::stoul(json.substr(i + 1, 4), nullptr, 16));
+                            if (cp >= 0xD800 && cp <= 0xDBFF && i + 10 < json.size() &&
+                                json[i + 5] == '\\' && json[i + 6] == 'u')
+                            {
+                                unsigned int lo = static_cast<unsigned int>(std::stoul(json.substr(i + 7, 4), nullptr, 16));
+                                if (lo >= 0xDC00 && lo <= 0xDFFF)
+                                {
+                                    cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                                    i += 6;
+                                }
+                            }
                             if (cp < 0x80)
+                            {
                                 out.push_back(static_cast<char>(cp));
+                            }
+                            else if (cp < 0x800)
+                            {
+                                out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            }
+                            else if (cp < 0x10000)
+                            {
+                                out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            }
+                            else if (cp <= 0x10FFFF)
+                            {
+                                out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+                                out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+                                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            }
                             i += 4;
                         }
                         catch (...) { out.push_back('u'); }
                     }
+
                     else
                     {
                         out.push_back('u');
@@ -2365,6 +2524,28 @@ std::string extract_ai_response_text(AiProvider provider,
         std::string combined;
         while ((pos = response_json.find("\"text\"", pos)) != std::string::npos)
         {
+            // Skip Gemini 2.5+ chain-of-thought parts marked with "thought": true
+            size_t obj_start = response_json.rfind('{', pos);
+            size_t obj_end = response_json.find('}', pos);
+            if (obj_start != std::string::npos && obj_end != std::string::npos)
+            {
+                std::string part_obj = response_json.substr(obj_start, obj_end - obj_start + 1);
+                size_t th = part_obj.find("\"thought\"");
+                if (th != std::string::npos)
+                {
+                    size_t tc = part_obj.find(':', th + 9);
+                    if (tc != std::string::npos)
+                    {
+                        size_t tv = tc + 1;
+                        while (tv < part_obj.size() && std::isspace(static_cast<unsigned char>(part_obj[tv]))) ++tv;
+                        if (part_obj.compare(tv, 4, "true") == 0)
+                        {
+                            pos += 6;
+                            continue;
+                        }
+                    }
+                }
+            }
             size_t colon = response_json.find(':', pos + 6);
             if (colon == std::string::npos) break;
             size_t val = colon + 1;
@@ -2375,6 +2556,7 @@ std::string extract_ai_response_text(AiProvider provider,
         }
         return combined.empty() ? response_json : combined;
     }
+
     // OpenAI-compatible: choices[0].message.content
     size_t ch = response_json.find("\"choices\"");
     std::string txt = find_json_string_field(

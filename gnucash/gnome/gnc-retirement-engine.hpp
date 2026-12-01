@@ -87,15 +87,17 @@ struct AccountBuckets
 {
     double taxable = 0.0;
     double taxable_basis = 0.0; // Cost basis for capital gains estimation
-    double tax_deferred = 0.0;  // 401(k), Traditional IRA, 403(b)
-    double tax_free = 0.0;      // Roth IRA, Roth 401(k)
-    double hsa = 0.0;           // Health Savings Account
+    double tax_deferred = 0.0; // 401(k), Traditional IRA, 403(b) (primary / combined)
+    double spouse_tax_deferred = 0.0; // Optional spouse-owned 401(k)/403(b)/IRA for exact RMDs
+    double tax_free = 0.0; // Roth IRA, Roth 401(k)
+    double hsa = 0.0; // Health Savings Account
 
     double total() const noexcept
     {
-        return taxable + tax_deferred + tax_free + hsa;
+        return taxable + tax_deferred + spouse_tax_deferred + tax_free + hsa;
     }
 };
+
 
 struct PlanInput
 {
@@ -149,6 +151,13 @@ struct PlanInput
     bool enable_aca = true;
     double aca_benchmark_premium = 8500.0; // Annual SLCSP per adult (today's $)
     bool aca_enforce_400_cliff = true;
+    int aca_household_size = 0; // 0 = auto (number of alive adults; set 3+ if claiming dependents)
+
+    // Early Withdrawal Penalty (10% on pre-59.5 tax-deferred draws unless Rule of 55 applies)
+    bool model_early_withdrawal_penalty = true;
+    bool rule_of_55_eligible = false;        // Primary separated >= age 55 with employer 401(k)/403(b)
+    bool spouse_rule_of_55_eligible = false; // Spouse separated >= age 55 with employer 401(k)/403(b)
+
 
     int monte_carlo_trials = 300;
     uint32_t random_seed = 42;
@@ -245,7 +254,9 @@ struct YearProjection
     double state_tax = 0.0;
     double irmaa_surcharge = 0.0;
     double aca_premium = 0.0;
+    double early_withdrawal_penalty = 0.0;
     double total_tax = 0.0;
+
 
     // Net spending achieved (nominal & real)
     double net_spending_nominal = 0.0;
@@ -513,7 +524,9 @@ double compute_aca_premium(double magi,
                            int age,
                            double benchmark_per_adult_real,
                            bool enforce_400_cliff,
-                           double inf_factor) noexcept;
+                           double inf_factor,
+                           int household_size_override = 0) noexcept;
+
 
 } // namespace gnc::retirement
 
