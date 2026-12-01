@@ -134,8 +134,10 @@ struct SectionTabWidgets
 
 struct GncPluginPageEstatePrivate
 {
+    GncPluginPageEstate* owner_page = nullptr;
     GtkWidget* root_widget = nullptr;
     GtkLabel* lbl_header = nullptr;
+
     GtkLabel* lbl_status = nullptr;
     GtkLabel* lbl_state_note = nullptr;
 
@@ -219,8 +221,11 @@ struct GncPluginPageEstatePrivate
     GtkWidget* btn_ai_stop = nullptr;
     SoupSession* soup_session = nullptr;
     GCancellable* ai_cancel = nullptr;
+    GCancellable* ai_models_cancel = nullptr;
+    guint save_timer_id = 0;
 
     // Data
+
     std::vector<EstateChecklistItem> items;
     std::vector<BeneficiaryAuditRow> ben_rows;
     std::vector<IceDirectoryRow> ice_rows;
@@ -241,14 +246,39 @@ static constexpr const char* ESTATE_GROUP_HEIR_TAX = "EstateHeirTax";
 static std::string
 today_iso_date()
 {
-    std::time_t t = std::time(nullptr);
-    std::tm tm_now{};
-    localtime_r(&t, &tm_now);
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
-                  tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday);
-    return buf;
+    GDateTime* dt = g_date_time_new_now_local();
+    if (!dt)
+        return "";
+    gchar* s = g_date_time_format(dt, "%Y-%m-%d");
+    g_date_time_unref(dt);
+    std::string out = s ? s : "";
+    g_free(s);
+    return out;
 }
+
+static GtkWindow*
+get_estate_parent_window(GncPluginPageEstatePrivate* priv)
+{
+    if (!priv || !priv->root_widget)
+        return nullptr;
+    GtkWidget* top = gtk_widget_get_toplevel(priv->root_widget);
+    return GTK_IS_WINDOW(top) ? GTK_WINDOW(top) : nullptr;
+}
+
+static std::string
+md_escape_cell(const std::string& s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s)
+    {
+        if (c == '|') out += "\\|";
+        else if (c == '\n' || c == '\r') out += ' ';
+        else out += c;
+    }
+    return out;
+}
+
 
 static bool
 is_date_stale(const std::string& iso_date)
@@ -461,6 +491,8 @@ html_escape(const std::string& s)
     return out;
 }
 
+static void populate_default_contacts_only(GncPluginPageEstatePrivate* priv);
+
 static void
 populate_default_florida_checklist(GncPluginPageEstatePrivate* priv)
 {
@@ -468,44 +500,43 @@ populate_default_florida_checklist(GncPluginPageEstatePrivate* priv)
     priv->ben_rows.clear();
     priv->ice_rows.clear();
 
-    // Section 1: Core Florida Legal Documents
+    // Section 1: Core Florida Legal Documents (generic, PII-free template)
     priv->items.push_back({
         false, SEC_LEGAL,
         "Last Will & Testament (with Self-Proving Affidavit)",
-        "Not Started", "2026 / Pre-Retirement", "Florida Estate Attorney", "",
+        "Not Started", "Pre-Retirement", "Florida Estate Attorney", "",
         "Names personal representative (executor), distributes assets lacking a beneficiary designation, "
         "and serves as a \"pour-over\" safety net if using a trust. Confirm two witnesses and a notarized "
         "self-proving affidavit so witnesses do not have to appear in probate court."
     });
     priv->items.push_back({
         false, SEC_LEGAL,
-        "Revocable Living Trust OR Florida Lady Bird Deed (Wood Duck Home)",
-        "Not Started", "2026 / Pre-Retirement", "Florida Estate Attorney", "",
-        "Avoids Florida probate at the second spouse's death while transferring equally to Hannah & Peyton (50/50) "
-        "outside probate, preserving full step-up in cost basis and Hillsborough County Homestead Exemption.\n"
+        "Revocable Living Trust OR Florida Lady Bird Deed (Primary Residence)",
+        "Not Started", "Pre-Retirement", "Florida Estate Attorney", "",
+        "Avoids Florida probate at the second spouse's death while transferring to heirs outside probate, "
+        "preserving full step-up in cost basis and Florida Homestead Exemption.\n"
         "- Lady Bird Deed (Enhanced Life Estate Deed): Lower cost & simple; retains full control to sell/refinance during lifetimes.\n"
         "- Revocable Living Trust: Preferred for unified management during incapacity, staged distributions, or multi-property coverage."
     });
     priv->items.push_back({
         false, SEC_LEGAL,
         "Florida Durable Power of Attorney (Financial)",
-        "Not Started", "2026 / Pre-Retirement", "Florida Estate Attorney", "",
-        "Appoints spouse plus backup agent (evaluate Hannah [age 26 Apr 2027] and/or Peyton as successor/co-agents) "
-        "to manage financial accounts, tax filings, and retirement rollovers if incapacitated. Confirm all \"superpowers\" "
-        "(gifting, beneficiary changes, trust creation/amendment) are separately initialed per post-2011 Florida statute "
-        "(Florida does not recognize springing POAs)."
+        "Not Started", "Pre-Retirement", "Florida Estate Attorney", "",
+        "Appoints spouse plus backup agent to manage financial accounts, tax filings, and retirement rollovers "
+        "if incapacitated. Confirm all \"superpowers\" (gifting, beneficiary changes, trust creation/amendment) "
+        "are separately initialed per post-2011 Florida statute (Florida does not recognize springing POAs)."
     });
     priv->items.push_back({
         false, SEC_LEGAL,
         "Designation of Health Care Surrogate & HIPAA Release",
-        "Not Started", "2026 / Pre-Retirement", "Florida Estate Attorney", "",
-        "Names who makes medical decisions if you cannot and grants immediate access to medical records "
-        "(evaluate Hannah [age 26 in Apr 2027] and/or Peyton as backup or successor surrogates)."
+        "Not Started", "Pre-Retirement", "Florida Estate Attorney", "",
+        "Names who makes medical decisions if you cannot and grants immediate access to medical records, "
+        "including backup or successor surrogates."
     });
     priv->items.push_back({
         false, SEC_LEGAL,
         "Living Will (Florida Statutory End-of-Life Directive)",
-        "Not Started", "2026 / Pre-Retirement", "Florida Estate Attorney", "",
+        "Not Started", "Pre-Retirement", "Florida Estate Attorney", "",
         "Documents end-of-life care preferences under Florida statutes."
     });
 
@@ -513,7 +544,7 @@ populate_default_florida_checklist(GncPluginPageEstatePrivate* priv)
     priv->items.push_back({
         false, SEC_TAX,
         "Avoid the HSA Non-Spouse Tax Trap",
-        "Not Started", "2027/2028 (Upon HSA Opening)", "Greg & Tammy", "",
+        "Not Started", "Upon HSA Opening", "Household", "",
         "A surviving spouse inherits an HSA tax-free as their own HSA, whereas a non-spouse (or estate) faces "
         "100% ordinary income taxation in the year of death. Never name \"My Estate\" as beneficiary, and spend down "
         "HSAs first later in life if only one spouse remains."
@@ -521,133 +552,116 @@ populate_default_florida_checklist(GncPluginPageEstatePrivate* priv)
     priv->items.push_back({
         false, SEC_TAX,
         "Plan Around the SECURE Act 10-Year Rule (Roth Conversion Ladder)",
-        "Not Started", "2036–2043 Conversion Window", "Greg & Tammy", "",
-        "Surviving spouses can roll inherited IRAs into their own IRA, while non-spouse heirs (Hannah & Peyton) "
-        "must empty inherited Traditional IRAs within 10 years. Execute the 2036–2043 Roth conversion ladder so "
-        "inherited Roth balances grow and distribute tax-free over that 10-year window (~95.5% starting portfolio is pre-tax)."
+        "Not Started", "Conversion Window", "Household", "",
+        "Surviving spouses can roll inherited IRAs into their own IRA, while non-spouse heirs must empty "
+        "inherited Traditional IRAs within 10 years. Evaluate Roth conversions in low-bracket years so "
+        "inherited Roth balances grow and distribute tax-free over that 10-year window."
     });
     priv->items.push_back({
         false, SEC_TAX,
         "Confirm \"Per Stirpes\" Designations Across All Accounts",
-        "Not Started", "Late 2026 / Ongoing", "Greg & Tammy", "",
+        "Not Started", "Annual Audit", "Household", "",
         "Select per stirpes (not per capita) across all retirement and TOD/POD accounts so a predeceased "
         "contingent beneficiary's share passes to their descendants."
     });
     priv->items.push_back({
         false, SEC_TAX,
         "File the Survivor Social Security Playbook in Estate Binder",
-        "Not Started", "2026 / Pre-Retirement", "Greg & Tammy", "",
+        "Not Started", "Pre-Retirement", "Household", "",
         "Place a one-page instruction sheet in the estate binder noting that upon the first spouse's death, "
-        "the survivor should contact SSA immediately to switch to the higher benefit (Greg's verified $45,900/yr "
-        "stopped-work FRA benefit at 67, or $56,916/yr if delayed to 70) rather than keeping the smaller check."
-    });
-    priv->items.push_back({
-        false, SEC_TAX,
-        "April 2027 Health Coverage Check (Hannah Turns 26)",
-        "Not Started", "April 2027", "Greg & Tammy / Hannah", "",
-        "Confirm Hannah's transition to her own health insurance when she turns 26 in April 2027 "
-        "(employer plans typically end coverage at the end of the birth month; ACA Marketplace plans allow "
-        "coverage through Dec 31 of the year turning 26)."
+        "the survivor should contact SSA immediately to switch to the higher survivor benefit rather than "
+        "keeping the smaller check."
     });
 
     // Section 4: Operational ICE & Digital Continuity
     priv->items.push_back({
         false, SEC_ICE,
         "Master Account & Bill-Pay Directory (Encrypted / Safe Copy)",
-        "Not Started", "Late 2026", "Greg & Tammy", "",
-        "Maintain one encrypted (or fireproof-safe) sheet listing every financial institution, account number, "
-        "insurance policy (home, auto, umbrella, ACA/Medicare), Hillsborough County property tax parcel ID, "
-        "and recurring auto-pay bills."
+        "Not Started", "Annual Audit", "Household", "",
+        "Maintain one encrypted (or fireproof-safe) sheet listing every financial institution, account identifier, "
+        "insurance policy (home, auto, umbrella, ACA/Medicare), county property tax parcel ID, and recurring auto-pay bills."
     });
     priv->items.push_back({
         false, SEC_ICE,
         "Password Manager & 2FA Recovery Keys in Physical Safe",
-        "Not Started", "Late 2026", "Greg & Tammy", "",
+        "Not Started", "Annual Audit", "Household", "",
         "Enable emergency access or store master credentials, authenticator recovery codes, and hardware backup keys "
-        "in the physical safe so Fidelity, NFCU, SSA, and HealthCare.gov remain accessible."
+        "in the physical safe so brokerage, banking, SSA, and healthcare portals remain accessible."
     });
     priv->items.push_back({
         false, SEC_ICE,
         "Email & Personal Domain Continuity Documentation",
-        "Not Started", "Late 2026", "Greg & Tammy", "",
+        "Not Started", "Annual Audit", "Household", "",
         "Document registrar logins, renewal dates, and admin credentials for personal email domain and cloud "
         "storage so account-recovery emails never lapse."
     });
     priv->items.push_back({
         false, SEC_ICE,
-        "Annual November 15 Estate, Beneficiary & ICE Audit",
-        "Not Started", "Annual Nov 15", "Greg & Tammy", "",
-        "Add a 15-minute beneficiary, titling, and ICE directory review to the annual November 15 Year-End Tax "
-        "& MAGI Audit to catch life events, new accounts, or Florida law updates."
+        "Annual Estate, Beneficiary & ICE Audit",
+        "Not Started", "Annual Nov 15", "Household", "",
+        "Perform an annual beneficiary, titling, and ICE directory review alongside your year-end tax audit "
+        "to catch life events, new accounts, or Florida law updates."
     });
 
     // Section 2: Account Titling & Beneficiary Audit
     priv->ben_rows.push_back({
-        false, "Greg's 401(k)", "$1,144,849",
-        "Tammy (100%)", "Hannah & Peyton (50/50, per stirpes)",
-        "Feb 2029: Re-enter immediately upon Fidelity Traditional IRA rollover", "", ""
+        false, "Primary Employer 401(k) / 403(b)", "",
+        "Spouse (100%)", "Heirs (equal split, per stirpes)",
+        "Re-verify immediately upon IRA rollover", "", ""
     });
     priv->ben_rows.push_back({
-        false, "Tammy's 403(b) & 401(a)", "$584,862",
-        "Greg (100%)", "Hannah & Peyton (50/50, per stirpes)",
-        "Jul 2030: Re-enter immediately upon Fidelity Traditional IRA rollover", "", ""
+        false, "Spouse Employer 403(b) / 401(k)", "",
+        "Spouse (100%)", "Heirs (equal split, per stirpes)",
+        "Re-verify immediately upon IRA rollover", "", ""
     });
     priv->ben_rows.push_back({
-        false, "Fidelity Traditional & Roth IRAs", "$54,100+ (legacy Roths)",
-        "Spouse (100%)", "Hannah & Peyton (50/50, per stirpes)",
-        "Late 2026 / 2027: Verify after moving Greg's $26k & Tammy's $28k legacy ~2011 Roth IRAs to Fidelity & 2026/2027 conversions", "", ""
+        false, "Traditional & Roth IRAs", "",
+        "Spouse (100%)", "Heirs (equal split, per stirpes)",
+        "Verify after custodian transfers or Roth conversions", "", ""
     });
     priv->ben_rows.push_back({
-        false, "Future HSAs (Separate per Spouse)", "TBD (2027/2028)",
-        "Spouse MUST be Primary (100%)", "Hannah & Peyton (50/50, per stirpes)",
-        "2027/2028: Immediately upon opening each Bronze+HSA account", "", ""
+        false, "HSAs (Separate per Spouse)", "",
+        "Spouse MUST be Primary (100%)", "Heirs (equal split, per stirpes)",
+        "Verify immediately upon opening", "", ""
     });
     priv->ben_rows.push_back({
-        false, "NFCU Accounts (-3190, Checking, CDs & Travel Cash)", "Cash Reserve",
-        "JTWROS (Spouse)", "POD to Hannah & Peyton (50/50, per stirpes)",
-        "Late 2026 / Nov 2027: Verify POD active on every sub-account (incl. pre-59.5 travel cash)", "", ""
+        false, "Checking / Savings / CDs", "",
+        "JTWROS (Spouse)", "POD to Heirs (per stirpes)",
+        "Verify POD active on every sub-account", "", ""
     });
     priv->ben_rows.push_back({
-        false, "Fidelity Taxable Brokerage", "Brokerage",
-        "JTWROS (Spouse)", "TOD to Hannah & Peyton (50/50, per stirpes)",
-        "Late 2026: Confirm TOD form on file after resolving cash/margin artifact", "", ""
+        false, "Taxable Brokerage", "",
+        "JTWROS (Spouse)", "TOD to Heirs (per stirpes)",
+        "Confirm TOD form on file", "", ""
     });
     priv->ben_rows.push_back({
-        false, "Peyton's 529 Plan", "$12,416",
+        false, "529 Education Plan(s)", "",
         "Owner (Current Spouse)", "Successor Owner: Other Spouse",
-        "Late 2026: Prevents probate freeze before May 2028 graduation", "", ""
+        "Verify successor owner to prevent probate freeze", "", ""
     });
     priv->ben_rows.push_back({
-        false, "Wood Duck Home (Primary Residence)", "$626,300",
-        "Tenants by the Entirety (TBE)", "Lady Bird Deed or Revocable Trust (50/50)",
-        "2027: Pull Hillsborough County recorded deed to confirm exact wording", "", ""
+        false, "Primary Residence (Florida Homestead)", "",
+        "Tenants by the Entirety (TBE)", "Lady Bird Deed or Revocable Trust",
+        "Pull county recorded deed to confirm exact wording", "", ""
     });
     priv->ben_rows.push_back({
-        false, "Paid-Off Vehicles (Tacoma, Z4, etc.)", "Vehicles",
+        false, "Vehicles", "",
         "Joint Title with \"OR\" (not \"AND\")", "Florida exempt-property rules",
-        "2027: Check Florida DMV titles for \"OR\" survivorship wording", "", ""
+        "Check Florida DMV titles for \"OR\" survivorship wording", "", ""
     });
 
     // Section 4: Starter ICE Directory
-    priv->ice_rows.push_back({false, "Financial", "Fidelity Investments", "IRAs / Brokerage / 401k Rollovers", "Password Manager + Safe Backup", "Verify TOD/Beneficiaries"});
-    priv->ice_rows.push_back({false, "Financial", "Navy Federal Credit Union (NFCU)", "-3190, Checking, CDs, Travel Cash", "Password Manager + Safe Backup", "Verify POD on all sub-accounts"});
-    priv->ice_rows.push_back({false, "Property/Tax", "Hillsborough County Property Appraiser / Tax", "Wood Duck Home Parcel ID", "Estate Binder + Safe", "Verify Homestead & TBE/Lady Bird Deed"});
-    priv->ice_rows.push_back({false, "Insurance", "Home / Auto / Umbrella / ACA / Medicare", "Policy #s & Carrier Portals", "Estate Binder + Password Manager", "Check auto-pay & Hannah Apr 2027 transition"});
+    priv->ice_rows.push_back({false, "Financial", "Primary Brokerage / IRA Custodian", "IRAs / Brokerage / Rollovers", "Password Manager + Safe Backup", "Verify TOD/Beneficiaries"});
+    priv->ice_rows.push_back({false, "Financial", "Primary Bank / Credit Union", "Checking, Savings, CDs", "Password Manager + Safe Backup", "Verify POD on all sub-accounts"});
+    priv->ice_rows.push_back({false, "Property/Tax", "County Property Appraiser / Tax", "Primary Residence Parcel ID", "Estate Binder + Safe", "Verify Homestead & TBE/Lady Bird Deed"});
+    priv->ice_rows.push_back({false, "Insurance", "Home / Auto / Umbrella / Health", "Policy #s & Carrier Portals", "Estate Binder + Password Manager", "Verify auto-pay & coverage dates"});
     priv->ice_rows.push_back({false, "Password/2FA", "Password Manager & Hardware 2FA Keys", "Master Vault + Recovery Codes", "Home Fireproof Safe", "Test emergency access annually"});
     priv->ice_rows.push_back({false, "Email/Domain", "Personal Email & Domain Registrar", "Domain Admin & Cloud Storage", "Password Manager + Safe Backup", "Check renewal dates & recovery email"});
-    priv->ice_rows.push_back({false, "Financial", "SSA.gov / Login.gov", "Greg & Tammy Benefit Accounts", "Password Manager + Safe Backup", "Includes Survivor SS Playbook"});
+    priv->ice_rows.push_back({false, "Financial", "SSA.gov / Login.gov", "Social Security Benefit Accounts", "Password Manager + Safe Backup", "Includes Survivor SS Playbook"});
 
-    priv->contacts.clear();
-    priv->contacts.push_back({"Personal Representative (Executor)", "Tammy / Greg (Spouse)", "", "", "", "Primary executor named in Will"});
-    priv->contacts.push_back({"Backup Executor", "", "", "", "", "Alternate if spouse unable to serve"});
-    priv->contacts.push_back({"Financial POA Agent", "Spouse", "", "", "", "Immediate durable financial authority"});
-    priv->contacts.push_back({"Backup Financial POA Agent", "Hannah / Peyton (evaluate)", "", "", "", "Successor agent when age-eligible"});
-    priv->contacts.push_back({"Health Care Surrogate", "Spouse", "", "", "", "Primary medical decision-maker"});
-    priv->contacts.push_back({"Backup Health Care Surrogate", "Hannah / Peyton (evaluate)", "", "", "", "Successor medical surrogate"});
-    priv->contacts.push_back({"Florida Estate Planning Attorney", "", "", "", "", "Drafts/reviews Will, Trust/Lady Bird, POA, Surrogate"});
-    priv->contacts.push_back({"CPA / Tax Advisor", "", "", "", "", "Roth ladder, MAGI, and estate/final return"});
-    priv->contacts.push_back({"Insurance Agent / Broker", "", "", "", "", "Home, auto, umbrella, ACA/Medicare"});
+    populate_default_contacts_only(priv);
 }
+
 
 static void
 populate_default_contacts_only(GncPluginPageEstatePrivate* priv)
@@ -898,7 +912,27 @@ save_estate_state(GncPluginPageEstatePrivate* priv, bool flush_book = true)
                 gnc_state_save(sess);
         }
     }
-}
+    }
+
+    static gboolean
+    on_debounced_estate_save(gpointer user_data)
+    {
+        auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
+        priv->save_timer_id = 0;
+        save_estate_state(priv, false);
+        return G_SOURCE_REMOVE;
+    }
+
+    static void
+    schedule_estate_save(GncPluginPageEstatePrivate* priv)
+    {
+        if (!priv || !priv->root_widget || priv->updating_ui)
+            return;
+        if (priv->save_timer_id)
+            g_source_remove(priv->save_timer_id);
+        priv->save_timer_id = g_timeout_add(500, on_debounced_estate_save, priv);
+    }
+
 
 static bool
 load_estate_from_keyfile(GncPluginPageEstatePrivate* priv, GKeyFile* kf)
@@ -918,11 +952,12 @@ load_estate_from_keyfile(GncPluginPageEstatePrivate* priv, GKeyFile* kf)
 
     priv->updating_ui = true;
     if (priv->entry_prepared_for)
-        gtk_entry_set_text(priv->entry_prepared_for, get_str(ESTATE_GROUP_META, "prepared_for", "Greg & Tammy").c_str());
+        gtk_entry_set_text(priv->entry_prepared_for, get_str(ESTATE_GROUP_META, "prepared_for", "Primary & Spouse").c_str());
     if (priv->entry_scenarios)
-        gtk_entry_set_text(priv->entry_scenarios, get_str(ESTATE_GROUP_META, "scenarios", "Scenario A (Jan 2027) & Scenario B (Jan 2028)").c_str());
+        gtk_entry_set_text(priv->entry_scenarios, get_str(ESTATE_GROUP_META, "scenarios", "Retirement & Continuity Plan").c_str());
     if (priv->entry_heirs)
-        gtk_entry_set_text(priv->entry_heirs, get_str(ESTATE_GROUP_META, "heirs", "Hannah (turns 26 Apr 2027) & Peyton (turns 21 Jan 2027) — 50% / 50% equal split, per stirpes").c_str());
+        gtk_entry_set_text(priv->entry_heirs, get_str(ESTATE_GROUP_META, "heirs", "Heirs (equal split, per stirpes)").c_str());
+
     if (priv->combo_state)
     {
         std::string st = get_str(ESTATE_GROUP_META, "state", "Florida");
@@ -934,7 +969,8 @@ load_estate_from_keyfile(GncPluginPageEstatePrivate* priv, GKeyFile* kf)
         gtk_combo_box_set_active(GTK_COMBO_BOX(priv->combo_state), idx);
     }
     if (priv->entry_jurisdiction)
-        gtk_entry_set_text(priv->entry_jurisdiction, get_str(ESTATE_GROUP_META, "jurisdiction", "Hillsborough County").c_str());
+        gtk_entry_set_text(priv->entry_jurisdiction, get_str(ESTATE_GROUP_META, "jurisdiction", "").c_str());
+
     if (priv->entry_attorney)
         gtk_entry_set_text(priv->entry_attorney, get_str(ESTATE_GROUP_META, "attorney", "").c_str());
     if (priv->entry_safe_location)
@@ -1036,16 +1072,17 @@ load_estate_from_keyfile(GncPluginPageEstatePrivate* priv, GKeyFile* kf)
             if (err) { g_error_free(err); return def; }
             return v;
         };
-        if (priv->spin_ht_trad) gtk_spin_button_set_value(priv->spin_ht_trad, get_dbl("trad_bal", 1729711.0));
-        if (priv->spin_ht_roth) gtk_spin_button_set_value(priv->spin_ht_roth, get_dbl("roth_bal", 54100.0));
+        if (priv->spin_ht_trad) gtk_spin_button_set_value(priv->spin_ht_trad, get_dbl("trad_bal", 500000.0));
+        if (priv->spin_ht_roth) gtk_spin_button_set_value(priv->spin_ht_roth, get_dbl("roth_bal", 100000.0));
         if (priv->spin_ht_heirs) gtk_spin_button_set_value(priv->spin_ht_heirs, get_dbl("heirs", 2.0));
         if (priv->spin_ht_rate) gtk_spin_button_set_value(priv->spin_ht_rate, get_dbl("tax_rate", 24.0));
         if (priv->spin_ht_growth) gtk_spin_button_set_value(priv->spin_ht_growth, get_dbl("growth_rate", 6.0));
         if (priv->combo_ht_strategy)
         {
             int st = g_key_file_get_integer(kf, ESTATE_GROUP_HEIR_TAX, "strategy", nullptr);
-            gtk_combo_box_set_active(GTK_COMBO_BOX(priv->combo_ht_strategy), std::clamp(st, 0, 1));
+            gtk_combo_box_set_active(GTK_COMBO_BOX(priv->combo_ht_strategy), std::clamp(st, 0, 2));
         }
+
     }
 
     priv->updating_ui = false;
@@ -1089,8 +1126,10 @@ update_progress_bars_and_triggers(GncPluginPageEstatePrivate* priv)
 
     int all_done = sec_done[0] + sec_done[1] + sec_done[2] + ben_done + ice_done;
     int all_tot  = sec_tot[0] + sec_tot[1] + sec_tot[2] + ben_tot + ice_tot;
+    std::string legal_lbl = "1. Core " + selected_state_name(priv) + " Legal Documents";
     set_pbar(priv->pbar_overall, all_done, all_tot, "Overall Estate & Continuity Readiness");
-    set_pbar(priv->pbar_legal, sec_done[SEC_LEGAL], sec_tot[SEC_LEGAL], "1. Core Florida Legal Documents");
+    set_pbar(priv->pbar_legal, sec_done[SEC_LEGAL], sec_tot[SEC_LEGAL], legal_lbl.c_str());
+
     set_pbar(priv->pbar_beneficiary, ben_done, ben_tot, "2. Account Titling & Beneficiary Audit");
     set_pbar(priv->pbar_tax, sec_done[SEC_TAX], sec_tot[SEC_TAX], "3. Tax & Inherited-Account Continuity");
     set_pbar(priv->pbar_ice, sec_done[SEC_ICE] + ice_done, sec_tot[SEC_ICE] + ice_tot, "4. ICE & Digital Continuity");
@@ -1273,7 +1312,11 @@ recompute_heir_tax_estimator(GncPluginPageEstatePrivate* priv)
        << "  |  Starting Inherited Roth: " << fmt_money_str(roth0) << "\n";
     os << "Heirs: " << heirs << "  |  Est. Heir Marginal Rate: " << (rate * 100.0)
        << "%  |  Growth: " << (growth * 100.0) << "%/yr\n";
-    os << "Strategy: " << (strat == 0 ? "Even 10-Year Spread" : "Year-10 Lump Sum (Deferral)") << "\n\n";
+    const char* strat_name = (strat == 0) ? "Even 10-Year Spread"
+        : (strat == 1) ? "Year-10 Lump Sum (Pre-RBD Deferral)"
+                       : "Post-RBD Annual RMDs (Yrs 1-9) + Year-10 Balloon (SECURE 2.0)";
+    os << "Strategy: " << strat_name << "\n";
+    os << "(Dollar figures reflect the basis of the starting balances entered above.)\n\n";
 
     double bal_trad = trad0;
     double bal_roth = roth0;
@@ -1282,13 +1325,21 @@ recompute_heir_tax_estimator(GncPluginPageEstatePrivate* priv)
     double tot_net_roth = 0.0;
 
     char line[160];
-    std::snprintf(line, sizeof(line), "%-4s  %-14s  %-14s  %-14s  %-14s\n",
+    std::snprintf(line, sizeof(line), "%-4s %-14s %-14s %-14s %-14s\n",
                   "Yr", "Trad Dist", "Heir Tax", "Net Trad", "Net Roth");
     os << line;
-    os << "----  --------------  --------------  --------------  --------------\n";
+    os << "---- -------------- -------------- -------------- --------------\n";
 
     for (int yr = 1; yr <= 10; ++yr)
     {
+        // IRS Single Life Expectancy RMD computed on prior year-end balance before current-year growth
+        double post_rbd_rmd = 0.0;
+        if (strat == 2 && yr < 10)
+        {
+            double le_divisor = std::max(1.0, 35.0 - static_cast<double>(yr - 1));
+            post_rbd_rmd = bal_trad / le_divisor;
+        }
+
         bal_trad *= (1.0 + growth);
         bal_roth *= (1.0 + growth);
 
@@ -1300,11 +1351,28 @@ recompute_heir_tax_estimator(GncPluginPageEstatePrivate* priv)
             dist_trad = bal_trad / rem;
             dist_roth = bal_roth / rem;
         }
-        else if (yr == 10)
+        else if (strat == 1)
         {
-            dist_trad = bal_trad;
-            dist_roth = bal_roth;
+            if (yr == 10)
+            {
+                dist_trad = bal_trad;
+                dist_roth = bal_roth;
+            }
         }
+        else
+        {
+            if (yr < 10)
+            {
+                dist_trad = std::min(bal_trad, post_rbd_rmd);
+                dist_roth = 0.0; // Inherited Roth IRAs have no annual RMDs in Years 1-9
+            }
+            else
+            {
+                dist_trad = bal_trad;
+                dist_roth = bal_roth;
+            }
+        }
+
 
         bal_trad -= dist_trad;
         bal_roth -= dist_roth;
@@ -1395,16 +1463,17 @@ load_estate_state(GncPluginPageEstatePrivate* priv)
     {
         priv->updating_ui = true;
         populate_default_florida_checklist(priv);
-        if (priv->entry_prepared_for) gtk_entry_set_text(priv->entry_prepared_for, "Greg & Tammy");
-        if (priv->entry_scenarios) gtk_entry_set_text(priv->entry_scenarios, "Scenario A (Jan 2027) & Scenario B (Jan 2028)");
-        if (priv->entry_heirs) gtk_entry_set_text(priv->entry_heirs, "Hannah (turns 26 Apr 2027) & Peyton (turns 21 Jan 2027) — 50% / 50% equal split, per stirpes");
+        if (priv->entry_prepared_for) gtk_entry_set_text(priv->entry_prepared_for, "Primary & Spouse");
+        if (priv->entry_scenarios) gtk_entry_set_text(priv->entry_scenarios, "Retirement & Continuity Plan");
+        if (priv->entry_heirs) gtk_entry_set_text(priv->entry_heirs, "Heirs (equal split, per stirpes)");
         if (priv->combo_state) gtk_combo_box_set_active(GTK_COMBO_BOX(priv->combo_state), DEFAULT_STATE_INDEX);
-        if (priv->entry_jurisdiction) gtk_entry_set_text(priv->entry_jurisdiction, "Hillsborough County");
+        if (priv->entry_jurisdiction) gtk_entry_set_text(priv->entry_jurisdiction, "");
         if (priv->entry_safe_location) gtk_entry_set_text(priv->entry_safe_location, "Home Fireproof Safe");
-        if (priv->entry_next_audit) gtk_entry_set_text(priv->entry_next_audit, "Nov 15 (Annual Tax & MAGI Audit)");
+        if (priv->entry_next_audit) gtk_entry_set_text(priv->entry_next_audit, "Nov 15 (Annual Estate & Tax Audit)");
         priv->updating_ui = false;
         save_estate_state(priv, false);
     }
+
     update_state_labels(priv);
     refresh_all_views(priv);
 }
@@ -1413,7 +1482,7 @@ static void
 on_meta_changed(GtkWidget*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
-    save_estate_state(priv, false);
+    schedule_estate_save(priv);
 }
 
 static void
@@ -1421,8 +1490,10 @@ on_state_changed(GtkComboBox*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
     update_state_labels(priv);
+    update_progress_bars_and_triggers(priv);
     save_estate_state(priv, true);
 }
+
 
 static void
 on_sec_toggle(GtkCellRendererToggle*, gchar* path_str, gpointer user_data)
@@ -1446,9 +1517,11 @@ on_sec_toggle(GtkCellRendererToggle*, gchar* path_str, gpointer user_data)
                 it.completed_date = today_iso_date();
             else if (!it.done)
                 it.completed_date.clear();
+            tab.selected_idx = -1;
             refresh_section_store(priv, sec);
             update_progress_bars_and_triggers(priv);
             save_estate_state(priv, true);
+
         }
     }
     gtk_tree_path_free(path);
@@ -1545,11 +1618,27 @@ on_sec_update_clicked(GtkButton*, gpointer user_data)
         g_free(s);
     }
     if (tab.entry_sp2_date) it.sp2_date = gtk_entry_get_text(tab.entry_sp2_date);
+    if (sec == SEC_LEGAL)
+    {
+        if (it.sp1_status == "Completed" && it.sp2_status == "Completed")
+        {
+            it.status = "Completed";
+            it.done = true;
+            if (it.completed_date.empty())
+                it.completed_date = today_iso_date();
+        }
+        else if (it.sp1_status == "Completed" || it.sp2_status == "Completed")
+        {
+            it.status = "In Progress";
+            it.done = false;
+        }
+    }
     it.details = read_text_view(tab.tv_details);
 
     refresh_section_store(priv, sec);
     update_progress_bars_and_triggers(priv);
     save_estate_state(priv, true);
+
 }
 
 static void
@@ -1607,10 +1696,14 @@ on_sec_delete_clicked(GtkButton*, gpointer user_data)
     if (tab.selected_idx < 0 || tab.selected_idx >= static_cast<gint>(priv->items.size()))
         return;
     priv->items.erase(priv->items.begin() + tab.selected_idx);
-    tab.selected_idx = -1;
-    refresh_section_store(priv, sec);
+    for (int s = 0; s < 3; ++s)
+    {
+        priv->sec_tabs[s].selected_idx = -1;
+        refresh_section_store(priv, s);
+    }
     update_progress_bars_and_triggers(priv);
     save_estate_state(priv, true);
+
 }
 
 static void
@@ -1650,7 +1743,9 @@ on_ben_toggle(GtkCellRendererToggle*, gchar* path_str, gpointer user_data)
             auto& b = priv->ben_rows[idx];
             b.verified = !b.verified;
             b.last_verified_date = b.verified ? today_iso_date() : "";
+            priv->selected_ben_idx = -1;
             refresh_ben_store(priv);
+
             update_progress_bars_and_triggers(priv);
             save_estate_state(priv, true);
         }
@@ -1896,7 +1991,9 @@ on_ice_toggle(GtkCellRendererToggle*, gchar* path_str, gpointer user_data)
         if (idx >= 0 && idx < static_cast<gint>(priv->ice_rows.size()))
         {
             priv->ice_rows[idx].verified = !priv->ice_rows[idx].verified;
+            priv->selected_ice_idx = -1;
             refresh_ice_store(priv);
+
             update_progress_bars_and_triggers(priv);
             save_estate_state(priv, true);
         }
@@ -2061,8 +2158,9 @@ on_ht_changed(GtkWidget*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
     recompute_heir_tax_estimator(priv);
-    save_estate_state(priv, false);
+    schedule_estate_save(priv);
 }
+
 
 static void
 on_ht_pull_book_clicked(GtkButton*, gpointer user_data)
@@ -2125,8 +2223,9 @@ on_ht_pull_planner_clicked(GtkButton*, gpointer user_data)
     save_estate_state(priv, true);
     if (priv->lbl_status)
     {
-        std::string msg = "Synced from Owl Retirement Planner: Tax-Deferred " + fmt_money_str(std::max(0.0, trad))
-                        + ", Roth " + fmt_money_str(std::max(0.0, roth));
+        std::string msg = "Synced projected nominal horizon balances from Owl: Tax-Deferred "
+            + fmt_money_str(std::max(0.0, trad)) + ", Roth " + fmt_money_str(std::max(0.0, roth));
+
         gtk_label_set_text(priv->lbl_status, msg.c_str());
     }
 }
@@ -2150,22 +2249,114 @@ on_stamp_audit_clicked(GtkButton*, gpointer user_data)
 }
 
 static void
-on_export_html_clicked(GtkButton*, gpointer user_data)
+on_save_estate_plan_clicked(GtkButton*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
+    GtkWindow* parent = get_estate_parent_window(priv);
     GtkWidget* dlg = gtk_file_chooser_dialog_new(
-        _("Export Estate Binder Report (HTML)"), nullptr, GTK_FILE_CHOOSER_ACTION_SAVE,
+        _("Save Estate Plan Backup"), parent, GTK_FILE_CHOOSER_ACTION_SAVE,
         _("_Cancel"), GTK_RESPONSE_CANCEL, _("_Save"), GTK_RESPONSE_ACCEPT, nullptr);
-    gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dlg), "Florida_Estate_Binder_Report.html");
+    gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dlg), TRUE);
+    gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dlg), "estate-plan.estateplan");
+    GtkFileFilter* flt = gtk_file_filter_new();
+    gtk_file_filter_set_name(flt, _("Estate Plan files (*.estateplan, *.conf)"));
+    gtk_file_filter_add_pattern(flt, "*.estateplan");
+    gtk_file_filter_add_pattern(flt, "*.conf");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dlg), flt);
+
     if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT)
     {
         gchar* path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
         if (path)
         {
-            std::string st = selected_state_name(priv);
-            std::ofstream f(path);
+            GKeyFile* kf = g_key_file_new();
+            write_estate_to_keyfile(priv, kf);
+            GError* err = nullptr;
+            if (g_key_file_save_to_file(kf, path, &err))
+            {
+                g_chmod(path, 0600);
+                if (priv->lbl_status)
+                    gtk_label_set_text(priv->lbl_status, _("Saved estate plan backup."));
+            }
+            else
+            {
+                if (priv->lbl_status)
+                    gtk_label_set_text(priv->lbl_status, err ? err->message : _("Failed to save estate plan."));
+                if (err) g_error_free(err);
+            }
+            g_key_file_free(kf);
+            g_free(path);
+        }
+    }
+    gtk_widget_destroy(dlg);
+}
+
+static void
+on_load_estate_plan_clicked(GtkButton*, gpointer user_data)
+{
+    auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
+    GtkWindow* parent = get_estate_parent_window(priv);
+    GtkWidget* dlg = gtk_file_chooser_dialog_new(
+        _("Load Estate Plan Backup"), parent, GTK_FILE_CHOOSER_ACTION_OPEN,
+        _("_Cancel"), GTK_RESPONSE_CANCEL, _("_Open"), GTK_RESPONSE_ACCEPT, nullptr);
+    GtkFileFilter* flt = gtk_file_filter_new();
+    gtk_file_filter_set_name(flt, _("Estate Plan files (*.estateplan, *.conf)"));
+    gtk_file_filter_add_pattern(flt, "*.estateplan");
+    gtk_file_filter_add_pattern(flt, "*.conf");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dlg), flt);
+
+    if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT)
+    {
+        gchar* path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
+        if (path)
+        {
+            GKeyFile* kf = g_key_file_new();
+            GError* err = nullptr;
+            if (g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, &err) &&
+                load_estate_from_keyfile(priv, kf))
+            {
+                update_state_labels(priv);
+                refresh_all_views(priv);
+                save_estate_state(priv, true);
+                if (priv->lbl_status)
+                    gtk_label_set_text(priv->lbl_status, _("Loaded estate plan backup."));
+            }
+            else
+            {
+                if (priv->lbl_status)
+                    gtk_label_set_text(priv->lbl_status, err ? err->message : _("Invalid estate plan file."));
+                if (err) g_error_free(err);
+            }
+            g_key_file_free(kf);
+            g_free(path);
+        }
+    }
+    gtk_widget_destroy(dlg);
+}
+
+static void
+on_export_html_clicked(GtkButton*, gpointer user_data)
+{
+    auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
+    std::string st = selected_state_name(priv);
+    std::string file_st = st;
+    for (char& c : file_st)
+        if (c == ' ') c = '_';
+    std::string def_name = file_st + "_Estate_Binder_Report.html";
+
+    GtkWidget* dlg = gtk_file_chooser_dialog_new(
+        _("Export Estate Binder Report (HTML)"), get_estate_parent_window(priv), GTK_FILE_CHOOSER_ACTION_SAVE,
+        _("_Cancel"), GTK_RESPONSE_CANCEL, _("_Save"), GTK_RESPONSE_ACCEPT, nullptr);
+    gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dlg), TRUE);
+    gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dlg), def_name.c_str());
+    if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT)
+    {
+        gchar* path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
+        if (path)
+        {
+            std::ostringstream f;
             f << "<!DOCTYPE html><html><head><meta charset='utf-8'>"
-              << "<title>" << html_escape(st) << " Estate & Continuity Binder</title>"
+              << "<title>" << html_escape(st) << " Estate &amp; Continuity Binder</title>"
               << "<style>body{font-family:sans-serif;max-width:960px;margin:24px auto;color:#222}"
               << "h1,h2{color:#1b4d3e}table{border-collapse:collapse;width:100%;margin:12px 0}"
               << "th,td{border:1px solid #ccc;padding:6px 8px;text-align:left;font-size:13px}"
@@ -2180,7 +2371,7 @@ on_export_html_clicked(GtkButton*, gpointer user_data)
               << " | <strong>Last Audit:</strong> " << html_escape(gtk_entry_get_text(priv->entry_last_audit))
               << " | <strong>Next Audit:</strong> " << html_escape(gtk_entry_get_text(priv->entry_next_audit)) << "</p>\n";
 
-            auto emit_sec = [&](int sec, const char* heading) {
+            auto emit_sec = [&](int sec, const std::string& heading) {
                 f << "<h2>" << heading << "</h2><table><tr><th>Status</th><th>Item</th><th>Trigger / Due</th><th>Owner</th><th>Date</th><th>Details &amp; Document</th></tr>\n";
                 for (const auto& it : priv->items)
                 {
@@ -2199,7 +2390,7 @@ on_export_html_clicked(GtkButton*, gpointer user_data)
                 f << "</table>\n";
             };
 
-            emit_sec(SEC_LEGAL, "1. Core Florida Legal Documents");
+            emit_sec(SEC_LEGAL, "1. Core " + html_escape(st) + " Legal Documents");
 
             f << "<h2>2. Account Titling &amp; Beneficiary Audit</h2><table>"
               << "<tr><th>Verified</th><th>Account / Asset</th><th>Approx. Value</th><th>Primary</th><th>Contingent / Structure</th><th>Re-Check Trigger</th><th>Date</th></tr>\n";
@@ -2245,8 +2436,20 @@ on_export_html_clicked(GtkButton*, gpointer user_data)
                   << "<td>" << html_escape(c.notes) << "</td></tr>\n";
             }
             f << "</table></body></html>\n";
-            if (priv->lbl_status)
-                gtk_label_set_text(priv->lbl_status, _("Exported HTML estate binder report."));
+
+            std::string out = f.str();
+            GError* err = nullptr;
+            if (g_file_set_contents(path, out.c_str(), static_cast<gssize>(out.size()), &err))
+            {
+                if (priv->lbl_status)
+                    gtk_label_set_text(priv->lbl_status, _("Exported HTML estate binder report."));
+            }
+            else
+            {
+                if (priv->lbl_status)
+                    gtk_label_set_text(priv->lbl_status, err ? err->message : _("Failed to write HTML report."));
+                if (err) g_error_free(err);
+            }
             g_free(path);
         }
     }
@@ -2257,24 +2460,30 @@ static void
 on_export_md_clicked(GtkButton*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
+    std::string st = selected_state_name(priv);
+    std::string file_st = st;
+    for (char& c : file_st)
+        if (c == ' ') c = '_';
+    std::string def_name = file_st + "_Estate_Continuity_Checklist.md";
+
     GtkWidget* dlg = gtk_file_chooser_dialog_new(
-        _("Export Estate Checklist (Markdown)"), nullptr, GTK_FILE_CHOOSER_ACTION_SAVE,
+        _("Export Estate Checklist (Markdown)"), get_estate_parent_window(priv), GTK_FILE_CHOOSER_ACTION_SAVE,
         _("_Cancel"), GTK_RESPONSE_CANCEL, _("_Save"), GTK_RESPONSE_ACCEPT, nullptr);
-    gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dlg), "Florida_Estate_Continuity_Checklist.md");
+    gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dlg), TRUE);
+    gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dlg), def_name.c_str());
     if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT)
     {
         gchar* path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
         if (path)
         {
-            std::string st = selected_state_name(priv);
-            std::ofstream f(path);
+            std::ostringstream f;
             f << "# " << st << " ESTATE & CONTINUITY CHECKLIST\n\n"
               << "**Prepared for:** " << gtk_entry_get_text(priv->entry_prepared_for)
               << " | **Scenarios:** " << gtk_entry_get_text(priv->entry_scenarios) << "\n"
               << "**State / County:** " << st << " (" << gtk_entry_get_text(priv->entry_jurisdiction) << ")\n"
               << "**Heirs:** " << gtk_entry_get_text(priv->entry_heirs) << "\n\n";
 
-            auto emit_md_sec = [&](int sec, const char* heading) {
+            auto emit_md_sec = [&](int sec, const std::string& heading) {
                 f << "## " << heading << "\n\n";
                 for (const auto& it : priv->items)
                 {
@@ -2290,15 +2499,18 @@ on_export_md_clicked(GtkButton*, gpointer user_data)
                 f << "\n";
             };
 
-            emit_md_sec(SEC_LEGAL, "1. Core Florida Legal Documents");
+            emit_md_sec(SEC_LEGAL, "1. Core " + st + " Legal Documents");
 
             f << "## 2. Account Titling & Beneficiary Audit\n\n"
               << "| Account / Asset | Value | Primary | Contingent / Structure | Re-Check Trigger | Status |\n"
               << "| :--- | :--- | :--- | :--- | :--- | :---: |\n";
             for (const auto& b : priv->ben_rows)
             {
-                f << "| " << b.account_name << " | " << b.approx_value << " | " << b.primary_beneficiary
-                  << " | " << b.contingent_structure << " | " << b.recheck_trigger
+                f << "| " << md_escape_cell(b.account_name)
+                  << " | " << md_escape_cell(b.approx_value)
+                  << " | " << md_escape_cell(b.primary_beneficiary)
+                  << " | " << md_escape_cell(b.contingent_structure)
+                  << " | " << md_escape_cell(b.recheck_trigger)
                   << " | [" << (b.verified ? "x" : " ") << "] |\n";
             }
             f << "\n";
@@ -2306,13 +2518,25 @@ on_export_md_clicked(GtkButton*, gpointer user_data)
             emit_md_sec(SEC_TAX, "3. Tax & Inherited-Account Continuity Rules");
             emit_md_sec(SEC_ICE, "4. Operational ICE & Digital Continuity");
 
-            if (priv->lbl_status)
-                gtk_label_set_text(priv->lbl_status, _("Exported Markdown checklist."));
+            std::string out = f.str();
+            GError* err = nullptr;
+            if (g_file_set_contents(path, out.c_str(), static_cast<gssize>(out.size()), &err))
+            {
+                if (priv->lbl_status)
+                    gtk_label_set_text(priv->lbl_status, _("Exported Markdown checklist."));
+            }
+            else
+            {
+                if (priv->lbl_status)
+                    gtk_label_set_text(priv->lbl_status, err ? err->message : _("Failed to write Markdown checklist."));
+                if (err) g_error_free(err);
+            }
             g_free(path);
         }
     }
     gtk_widget_destroy(dlg);
 }
+
 
 static void
 on_reset_defaults_clicked(GtkButton*, gpointer user_data)
@@ -2415,7 +2639,34 @@ apply_estate_ai_provider_defaults(GncPluginPageEstatePrivate* priv, int idx)
         gtk_entry_set_text(priv->entry_ai_endpoint, "https://api.openai.com/v1/chat/completions");
         populate_estate_ai_models(priv, {"gpt-4o-mini", "gpt-4o", "o3-mini"}, "gpt-4o-mini");
     }
+
+    std::string cfg = shared_ai_config_path();
+    GKeyFile* kf = g_key_file_new();
+    if (!cfg.empty() && g_key_file_load_from_file(kf, cfg.c_str(), G_KEY_FILE_NONE, nullptr))
+    {
+        auto read_per_prov = [&](const char* prefix) -> std::string {
+            std::string key = std::string(prefix) + "_" + std::to_string(idx);
+            if (gchar* v = g_key_file_get_string(kf, "RetirementAI", key.c_str(), nullptr))
+            {
+                std::string s(v);
+                g_free(v);
+                return s;
+            }
+            return {};
+        };
+        std::string ep = read_per_prov("ai_endpoint");
+        if (!ep.empty() && priv->entry_ai_endpoint)
+            gtk_entry_set_text(priv->entry_ai_endpoint, ep.c_str());
+        std::string md = read_per_prov("ai_model");
+        if (!md.empty() && priv->entry_ai_model)
+            gtk_entry_set_text(priv->entry_ai_model, md.c_str());
+        std::string ak = read_per_prov("ai_api_key");
+        if (priv->entry_ai_key)
+            gtk_entry_set_text(priv->entry_ai_key, ak.c_str());
+    }
+    g_key_file_free(kf);
 }
+
 
 static void
 load_shared_ai_config(GncPluginPageEstatePrivate* priv)
@@ -2468,9 +2719,15 @@ save_shared_ai_config(GncPluginPageEstatePrivate* priv)
     save_s("ai_endpoint", "ai_endpoint", priv->entry_ai_endpoint);
     save_s("ai_model", "ai_model", priv->entry_ai_model);
     save_s("ai_api_key", "ai_api_key", priv->entry_ai_key);
+    if (gchar* dir = g_path_get_dirname(cfg.c_str()))
+    {
+        g_mkdir_with_parents(dir, 0700);
+        g_free(dir);
+    }
     g_key_file_save_to_file(kf, cfg.c_str(), nullptr);
     g_chmod(cfg.c_str(), 0600);
     g_key_file_free(kf);
+
 }
 
 static std::string
@@ -2497,17 +2754,23 @@ build_estate_ai_summary(GncPluginPageEstatePrivate* priv)
         os << "\n";
     }
 
-    os << "\nBeneficiary & Asset Audit (no account numbers):\n";
-    for (const auto& b : priv->ben_rows)
+    os << "\nBeneficiary & Asset Audit (anonymized — no account names, numbers, or personal names):\n";
+    for (size_t i = 0; i < priv->ben_rows.size(); ++i)
     {
+        const auto& b = priv->ben_rows[i];
         bool stale = !b.verified || is_date_stale(b.last_verified_date);
-        os << "- [" << (b.verified ? "x" : " ") << "] " << b.account_name
-           << " | Value: " << b.approx_value
-           << " | Primary: " << b.primary_beneficiary
-           << " | Contingent: " << b.contingent_structure
-           << " | Trigger: " << b.recheck_trigger
+        std::string lc_cont = b.contingent_structure;
+        for (char& ch : lc_cont) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        bool has_per_stirpes = (lc_cont.find("per stirpes") != std::string::npos);
+        os << "- [" << (b.verified ? "x" : " ") << "] Account #" << (i + 1)
+           << " | Value: " << (b.approx_value.empty() ? "Unspecified" : b.approx_value)
+           << " | Primary Set: " << (b.primary_beneficiary.empty() ? "No" : "Yes")
+           << " | Contingent Set: " << (b.contingent_structure.empty() ? "No" : "Yes")
+           << " | Per Stirpes: " << (has_per_stirpes ? "Yes" : "Unspecified")
+           << " | Has Trigger: " << (b.recheck_trigger.empty() ? "No" : "Yes")
            << " | Audit: " << (b.verified ? (stale ? "Stale >12m" : "Current") : "Pending") << "\n";
     }
+
 
     if (priv->spin_ht_trad)
     {
@@ -2550,6 +2813,7 @@ ensure_estate_soup(GncPluginPageEstatePrivate* priv)
 
 struct EstateAiCtx
 {
+    GWeakRef page_ref{};
     GncPluginPageEstatePrivate* priv = nullptr;
     gnc::retirement::AiProvider provider = gnc::retirement::AiProvider::Ollama;
     GInputStream* stream = nullptr;
@@ -2557,17 +2821,28 @@ struct EstateAiCtx
     std::string full_reply;
     bool cleared_thinking = false;
 
+    EstateAiCtx(GncPluginPageEstate* page, GncPluginPageEstatePrivate* p_priv, gnc::retirement::AiProvider p) : priv(p_priv), provider(p)
+    {
+        g_weak_ref_init(&page_ref, page);
+    }
     ~EstateAiCtx()
     {
         if (stream) g_object_unref(stream);
+        g_weak_ref_clear(&page_ref);
     }
+    EstateAiCtx(const EstateAiCtx&) = delete;
+    EstateAiCtx& operator=(const EstateAiCtx&) = delete;
 };
 
 static void
 finish_estate_ai_stream(std::unique_ptr<EstateAiCtx> ctx, const char* err_msg = nullptr)
 {
+    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
+    if (!page_obj) return;
+    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
     auto* priv = ctx->priv;
     if (!priv || !priv->root_widget) return;
+
     if (priv->btn_ai_stop) gtk_widget_set_sensitive(priv->btn_ai_stop, FALSE);
     if (err_msg)
     {
@@ -2597,15 +2872,24 @@ static void
 on_estate_ai_stream_read(GObject* source, GAsyncResult* res, gpointer user_data)
 {
     std::unique_ptr<EstateAiCtx> ctx(static_cast<EstateAiCtx*>(user_data));
-    auto* priv = ctx->priv;
     GError* err = nullptr;
     GBytes* bytes = g_input_stream_read_bytes_finish(G_INPUT_STREAM(source), res, &err);
+    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
+    if (!page_obj)
+    {
+        if (bytes) g_bytes_unref(bytes);
+        if (err) g_error_free(err);
+        return;
+    }
+    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
+    auto* priv = ctx->priv;
     if (!priv || !priv->root_widget)
     {
         if (bytes) g_bytes_unref(bytes);
         if (err) g_error_free(err);
         return;
     }
+
     if (!bytes)
     {
         std::string msg = std::string("Stream failed: ") + (err ? err->message : "Unknown error");
@@ -2651,15 +2935,24 @@ static void
 on_estate_ai_send_opened(GObject* source, GAsyncResult* res, gpointer user_data)
 {
     std::unique_ptr<EstateAiCtx> ctx(static_cast<EstateAiCtx*>(user_data));
-    auto* priv = ctx->priv;
     GError* err = nullptr;
     GInputStream* in_stream = soup_session_send_finish(SOUP_SESSION(source), res, &err);
+    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
+    if (!page_obj)
+    {
+        if (in_stream) g_object_unref(in_stream);
+        if (err) g_error_free(err);
+        return;
+    }
+    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
+    auto* priv = ctx->priv;
     if (!priv || !priv->root_widget)
     {
         if (in_stream) g_object_unref(in_stream);
         if (err) g_error_free(err);
         return;
     }
+
     if (!in_stream)
     {
         std::string msg = std::string("Request failed: ") + (err ? err->message : "Unknown network error");
@@ -2684,15 +2977,24 @@ static void
 on_estate_ai_gemini_finished(GObject* source, GAsyncResult* res, gpointer user_data)
 {
     std::unique_ptr<EstateAiCtx> ctx(static_cast<EstateAiCtx*>(user_data));
-    auto* priv = ctx->priv;
     GError* err = nullptr;
     GBytes* bytes = soup_session_send_and_read_finish(SOUP_SESSION(source), res, &err);
+    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
+    if (!page_obj)
+    {
+        if (bytes) g_bytes_unref(bytes);
+        if (err) g_error_free(err);
+        return;
+    }
+    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
+    auto* priv = ctx->priv;
     if (!priv || !priv->root_widget)
     {
         if (bytes) g_bytes_unref(bytes);
         if (err) g_error_free(err);
         return;
     }
+
     if (priv->btn_ai_stop) gtk_widget_set_sensitive(priv->btn_ai_stop, FALSE);
     if (!bytes)
     {
@@ -2715,15 +3017,24 @@ static void
 on_estate_ai_models_finished(GObject* source, GAsyncResult* res, gpointer user_data)
 {
     std::unique_ptr<EstateAiCtx> ctx(static_cast<EstateAiCtx*>(user_data));
-    auto* priv = ctx->priv;
     GError* err = nullptr;
     GBytes* bytes = soup_session_send_and_read_finish(SOUP_SESSION(source), res, &err);
+    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
+    if (!page_obj)
+    {
+        if (bytes) g_bytes_unref(bytes);
+        if (err) g_error_free(err);
+        return;
+    }
+    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
+    auto* priv = ctx->priv;
     if (!priv || !priv->root_widget)
     {
         if (bytes) g_bytes_unref(bytes);
         if (err) g_error_free(err);
         return;
     }
+
     if (!bytes)
     {
         std::string msg = std::string("Model list failed: ") + (err ? err->message : "Unknown error");
@@ -2787,8 +3098,15 @@ on_estate_ai_refresh_models(GtkButton*, gpointer user_data)
     else if (provider == gnc::retirement::AiProvider::OpenAICompatible && !api_key.empty())
         soup_message_headers_append(soup_message_get_request_headers(msg), "Authorization", ("Bearer " + api_key).c_str());
     if (priv->lbl_ai_status) gtk_label_set_text(priv->lbl_ai_status, _("Fetching models..."));
-    auto* ctx = new EstateAiCtx{priv, provider};
-    soup_session_send_and_read_async(priv->soup_session, msg, G_PRIORITY_DEFAULT, nullptr, on_estate_ai_models_finished, ctx);
+    if (priv->ai_models_cancel)
+    {
+        g_cancellable_cancel(priv->ai_models_cancel);
+        g_object_unref(priv->ai_models_cancel);
+    }
+    priv->ai_models_cancel = g_cancellable_new();
+    auto* ctx = new EstateAiCtx(priv->owner_page, priv, provider);
+    soup_session_send_and_read_async(priv->soup_session, msg, G_PRIORITY_DEFAULT, priv->ai_models_cancel, on_estate_ai_models_finished, ctx);
+
     g_object_unref(msg);
 }
 
@@ -2857,12 +3175,29 @@ send_estate_ai_prompt(GncPluginPageEstatePrivate* priv, const std::string& quest
     if (sys_prompt.empty()) sys_prompt = estate_ai_default_system_prompt();
     std::string full_prompt = build_estate_ai_summary(priv) + "\nQuestion: " + question;
     const bool use_stream = (provider != gnc::retirement::AiProvider::Gemini);
-    // For the estate page, use safe defaults: no thinking (Gemini 2.0-compatible) with a
-    // generous token limit.  Users can adjust by switching to the retirement planner AI tab.
+    // Load saved max_tokens and Gemini thinking_budget from shared retirement-ai.conf
     gnc::retirement::AiConfig ai_cfg;
-    ai_cfg.max_tokens      = 2048;
-    ai_cfg.thinking_budget = -1; // omit thinkingConfig → works with all Gemini versions
+    ai_cfg.max_tokens = 4096;
+    ai_cfg.thinking_budget = -1;
+    {
+        std::string cfg = shared_ai_config_path();
+        GKeyFile* kf = g_key_file_new();
+        if (!cfg.empty() && g_key_file_load_from_file(kf, cfg.c_str(), G_KEY_FILE_NONE, nullptr))
+        {
+            if (g_key_file_has_key(kf, "RetirementAI", "ai_max_tokens", nullptr))
+                ai_cfg.max_tokens = std::clamp(g_key_file_get_integer(kf, "RetirementAI", "ai_max_tokens", nullptr), 256, 65536);
+            if (provider == gnc::retirement::AiProvider::Gemini &&
+                g_key_file_has_key(kf, "RetirementAI", "ai_thinking_preset", nullptr))
+            {
+                static const int kBudgets[] = { -1, 0, 1024, 8192, 24576 };
+                int ti = std::clamp(g_key_file_get_integer(kf, "RetirementAI", "ai_thinking_preset", nullptr), 0, 4);
+                ai_cfg.thinking_budget = kBudgets[ti];
+            }
+        }
+        g_key_file_free(kf);
+    }
     std::string body = gnc::retirement::build_ai_request_json(provider, model, sys_prompt, full_prompt, use_stream, ai_cfg);
+
 
     SoupMessage* msg = soup_message_new("POST", url.c_str());
     if (!msg) { set_estate_ai_response(priv, "Invalid endpoint URL: " + url); return; }
@@ -2879,8 +3214,9 @@ send_estate_ai_prompt(GncPluginPageEstatePrivate* priv, const std::string& quest
     if (priv->lbl_ai_status) gtk_label_set_text(priv->lbl_ai_status, use_stream ? _("Streaming response...") : _("Contacting Gemini..."));
     set_estate_ai_response(priv, use_stream ? "Thinking (streaming tokens)..." : "Thinking...");
 
-    auto* ctx = new EstateAiCtx{priv, provider};
+    auto* ctx = new EstateAiCtx(priv->owner_page, priv, provider);
     if (use_stream)
+
         soup_session_send_async(priv->soup_session, msg, G_PRIORITY_DEFAULT, priv->ai_cancel, on_estate_ai_send_opened, ctx);
     else
         soup_session_send_and_read_async(priv->soup_session, msg, G_PRIORITY_DEFAULT, priv->ai_cancel, on_estate_ai_gemini_finished, ctx);
@@ -3297,7 +3633,9 @@ static void
 gnc_plugin_page_estate_init(GncPluginPageEstate* page)
 {
     auto priv = GNC_PLUGIN_PAGE_ESTATE_GET_PRIVATE(page);
+    priv->owner_page = page;
     new (&priv->items) std::vector<EstateChecklistItem>();
+
     new (&priv->ben_rows) std::vector<BeneficiaryAuditRow>();
     new (&priv->ice_rows) std::vector<IceDirectoryRow>();
     new (&priv->contacts) std::vector<FiduciaryContact>();
@@ -3338,11 +3676,15 @@ gnc_plugin_page_estate_create_widget(GncPluginPage* plugin_page)
     gtk_box_pack_start(GTK_BOX(tbar), GTK_WIDGET(priv->lbl_header), FALSE, FALSE, 4);
 
     GtkWidget* btn_audit = gtk_button_new_with_label(_("Audit Complete (Today)"));
+    GtkWidget* btn_save_p = gtk_button_new_with_label(_("Save Plan…"));
+    GtkWidget* btn_load_p = gtk_button_new_with_label(_("Load Plan…"));
     GtkWidget* btn_html = gtk_button_new_with_label(_("Export Binder Report (HTML)"));
     GtkWidget* btn_md = gtk_button_new_with_label(_("Export Checklist (Markdown)"));
     GtkWidget* btn_reset = gtk_button_new_with_label(_("Load Template…"));
     GtkWidget* btn_help = gtk_button_new_with_label(_("Help (F1)"));
     g_signal_connect(btn_audit, "clicked", G_CALLBACK(on_stamp_audit_clicked), priv);
+    g_signal_connect(btn_save_p, "clicked", G_CALLBACK(on_save_estate_plan_clicked), priv);
+    g_signal_connect(btn_load_p, "clicked", G_CALLBACK(on_load_estate_plan_clicked), priv);
     g_signal_connect(btn_html, "clicked", G_CALLBACK(on_export_html_clicked), priv);
     g_signal_connect(btn_md, "clicked", G_CALLBACK(on_export_md_clicked), priv);
     g_signal_connect(btn_reset, "clicked", G_CALLBACK(on_reset_defaults_clicked), priv);
@@ -3355,7 +3697,10 @@ gnc_plugin_page_estate_create_widget(GncPluginPage* plugin_page)
     gtk_box_pack_end(GTK_BOX(tbar), btn_reset, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(tbar), btn_md, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(tbar), btn_html, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(tbar), btn_load_p, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(tbar), btn_save_p, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(tbar), btn_audit, FALSE, FALSE, 0);
+
     gtk_box_pack_start(GTK_BOX(root), tbar, FALSE, FALSE, 0);
 
     GtkWidget* nb = gtk_notebook_new();
@@ -3713,15 +4058,17 @@ gnc_plugin_page_estate_create_widget(GncPluginPage* plugin_page)
         g_signal_connect(s, "value-changed", G_CALLBACK(on_ht_changed), priv);
         return s;
     };
-    priv->spin_ht_trad   = make_spin(1729711.0, 0.0, 50000000.0, 10000.0);
-    priv->spin_ht_roth   = make_spin(54100.0, 0.0, 50000000.0, 5000.0);
-    priv->spin_ht_heirs  = make_spin(2.0, 1.0, 20.0, 1.0);
+    priv->spin_ht_trad = make_spin(500000.0, 0.0, 50000000.0, 10000.0);
+    priv->spin_ht_roth = make_spin(100000.0, 0.0, 50000000.0, 5000.0);
+    priv->spin_ht_heirs = make_spin(2.0, 1.0, 20.0, 1.0);
     gtk_spin_button_set_digits(priv->spin_ht_heirs, 0);
-    priv->spin_ht_rate   = make_spin(24.0, 0.0, 60.0, 1.0);
+    priv->spin_ht_rate = make_spin(24.0, 0.0, 60.0, 1.0);
     priv->spin_ht_growth = make_spin(6.0, 0.0, 15.0, 0.5);
     priv->combo_ht_strategy = GTK_COMBO_BOX_TEXT(gtk_combo_box_text_new());
     gtk_combo_box_text_append_text(priv->combo_ht_strategy, _("Even 10-Year Spread"));
-    gtk_combo_box_text_append_text(priv->combo_ht_strategy, _("Year-10 Lump Sum (Max Deferral)"));
+    gtk_combo_box_text_append_text(priv->combo_ht_strategy, _("Year-10 Lump Sum (Pre-RBD Deferral)"));
+    gtk_combo_box_text_append_text(priv->combo_ht_strategy, _("Post-RBD Annual RMDs + Yr-10 Balloon (SECURE 2.0)"));
+
     gtk_combo_box_set_active(GTK_COMBO_BOX(priv->combo_ht_strategy), 0);
     g_signal_connect(priv->combo_ht_strategy, "changed", G_CALLBACK(on_ht_changed), priv);
 
@@ -3884,6 +4231,11 @@ gnc_plugin_page_estate_destroy_widget(GncPluginPage* plugin_page)
     auto priv = GNC_PLUGIN_PAGE_ESTATE_GET_PRIVATE(page);
     if (priv->root_widget)
     {
+        if (priv->save_timer_id)
+        {
+            g_source_remove(priv->save_timer_id);
+            priv->save_timer_id = 0;
+        }
         save_estate_state(priv, true);
         if (priv->ai_cancel)
         {
@@ -3891,6 +4243,13 @@ gnc_plugin_page_estate_destroy_widget(GncPluginPage* plugin_page)
             g_object_unref(priv->ai_cancel);
             priv->ai_cancel = nullptr;
         }
+        if (priv->ai_models_cancel)
+        {
+            g_cancellable_cancel(priv->ai_models_cancel);
+            g_object_unref(priv->ai_models_cancel);
+            priv->ai_models_cancel = nullptr;
+        }
+
         if (priv->soup_session)
         {
             g_object_unref(priv->soup_session);
