@@ -726,4 +726,107 @@ TEST(RetirementEngine, AiSummaryRequestResponseAndWhatIfParser)
     EXPECT_EQ(extract_ai_stream_line(AiProvider::OpenAICompatible, "data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}"), " world");
     EXPECT_EQ(extract_ai_stream_line(AiProvider::OpenAICompatible, "data: [DONE]"), "");
     EXPECT_EQ(extract_ai_stream_line(AiProvider::Gemini, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"!\"}]}}]}"), "!");
-}
+    }
+
+    TEST(RetirementEngine, PerSpouseTaxDeferredRmdGuardrailsAndOwnersRoundTrip)
+    {
+        PlanInput in;
+        in.current_age = 72;
+        in.retirement_age = 72;
+        in.horizon_age = 80;
+        in.has_spouse = true;
+        in.spouse_current_age = 68;
+        in.spouse_retirement_age = 68;
+        in.spouse_horizon_age = 82;
+        in.filing_status = FilingStatus::MarriedFilingJointly;
+        in.initial_balances.tax_deferred = 500000.0;
+        in.initial_balances.spouse_tax_deferred = 500000.0;
+        in.enable_guardrails = true;
+        in.monte_carlo_trials = 10;
+
+        PlanResult res = simulate_plan(in, WithdrawalStrategy::StandardTaxableFirst, 67, 40000.0, 67);
+        EXPECT_TRUE(res.plan_feasible);
+        ASSERT_GE(res.schedule.size(), 2u);
+        EXPECT_GT(res.schedule[1].rmd_amount, 10000.0);
+        EXPECT_LT(res.schedule[1].rmd_amount, 30000.0);
+
+        std::string summary = build_ai_plan_summary(in, res);
+        EXPECT_NE(summary.find("SpouseTaxDeferred=500000"), std::string::npos);
+
+        std::vector<std::pair<std::string, TaxBucket>> ov = {
+            {"Assets:Spouse 403b", TaxBucket::TaxDeferred}
+        };
+        std::vector<std::string> sp_owners = {"Assets:Spouse 403b"};
+        std::string ini = serialize_plan_ini(in, ov, {}, sp_owners);
+        EXPECT_NE(ini.find("[AccountOwners]"), std::string::npos);
+
+        PlanInput rt;
+        std::vector<std::pair<std::string, TaxBucket>> rt_ov;
+        std::vector<std::string> rt_ex;
+        std::vector<std::string> rt_sp;
+        ASSERT_TRUE(deserialize_plan_ini(ini, rt, rt_ov, &rt_ex, &rt_sp));
+        ASSERT_EQ(rt_sp.size(), 1u);
+        EXPECT_EQ(rt_sp[0], "Assets:Spouse 403b");
+    }
+
+    TEST(RetirementEngine, EarlyWithdrawalPenaltyRuleOf55AndCsvColumn)
+    {
+        PlanInput in;
+        in.current_age = 57;
+        in.retirement_age = 57;
+        in.horizon_age = 62;
+        in.filing_status = FilingStatus::Single;
+        in.initial_balances.tax_deferred = 800000.0;
+        in.ss_fra_annual = 0.0;
+        in.enable_aca = false;
+        in.model_early_withdrawal_penalty = true;
+        in.rule_of_55_eligible = false;
+        in.events.push_back({"Roof", 57, -20000.0, TaxBucket::TaxDeferred});
+
+        PlanResult r_pen = simulate_plan(in, WithdrawalStrategy::TaxDeferredFirst, 67, 50000.0);
+        ASSERT_FALSE(r_pen.schedule.empty());
+        EXPECT_GT(r_pen.schedule[0].early_withdrawal_penalty, 5000.0);
+
+        std::string csv = export_schedule_csv(in, r_pen, true);
+        EXPECT_NE(csv.find("ACAPremium,EarlyPenalty,TotalTax"), std::string::npos);
+
+        in.rule_of_55_eligible = true;
+        PlanResult r_exempt = simulate_plan(in, WithdrawalStrategy::TaxDeferredFirst, 67, 50000.0);
+        ASSERT_FALSE(r_exempt.schedule.empty());
+        EXPECT_DOUBLE_EQ(r_exempt.schedule[0].early_withdrawal_penalty, 0.0);
+        EXPECT_LT(r_exempt.lifetime_taxes_real, r_pen.lifetime_taxes_real);
+    }
+
+    TEST(RetirementEngine, AcaHouseholdSizeOverride)
+    {
+        double prem_2 = compute_aca_premium(95000.0, FilingStatus::MarriedFilingJointly, 57, 8500.0, true, 1.0, 2);
+        double prem_3 = compute_aca_premium(95000.0, FilingStatus::MarriedFilingJointly, 57, 8500.0, true, 1.0, 3);
+        EXPECT_DOUBLE_EQ(prem_2, 17000.0);
+        EXPECT_LT(prem_3, 9000.0);
+    }
+
+    TEST(RetirementEngine, SensitivityMatrixWithGlidePathAndCachedHtml)
+    {
+        PlanInput in;
+        in.current_age = 60;
+        in.retirement_age = 65;
+        in.horizon_age = 88;
+        in.initial_balances.taxable = 300000.0;
+        in.initial_balances.tax_deferred = 700000.0;
+        in.ss_fra_annual = 30000.0;
+        in.enable_glide_path = true;
+        in.equity_pct_pre_ret = 75.0;
+        in.equity_pct_in_ret = 50.0;
+        in.monte_carlo_trials = 15;
+
+        PlanResult res = simulate_plan(in, WithdrawalStrategy::StandardTaxableFirst, 67, 55000.0);
+        auto mat = run_sensitivity_matrix(in, WithdrawalStrategy::StandardTaxableFirst, 67, 55000.0);
+        ASSERT_EQ(mat.cells.size(), 5u);
+        EXPECT_GT(mat.cells[4][2].final_bequest_real, mat.cells[0][2].final_bequest_real);
+
+        auto stress = run_sequence_stress_tests(in, WithdrawalStrategy::StandardTaxableFirst, 67, 55000.0);
+        auto hist = run_historical_backtests(in, WithdrawalStrategy::StandardTaxableFirst, 67, 55000.0);
+        std::string html = export_report_html(in, res, &stress, &hist);
+        EXPECT_NE(html.find("Historical Market Backtests"), std::string::npos);
+    }
+

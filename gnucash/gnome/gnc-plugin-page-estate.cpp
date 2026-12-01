@@ -356,12 +356,14 @@ collect_gnucash_asset_accounts()
 }
 
 static void
-browse_and_set_doc_path(GtkEntry* entry)
+browse_and_set_doc_path(GtkEntry* entry, GtkWindow* parent)
 {
     if (!entry) return;
     GtkWidget* dlg = gtk_file_chooser_dialog_new(
-        _("Select Document or Scan"), nullptr, GTK_FILE_CHOOSER_ACTION_OPEN,
+        _("Select Document or Scan"), parent, GTK_FILE_CHOOSER_ACTION_OPEN,
         _("_Cancel"), GTK_RESPONSE_CANCEL, _("_Open"), GTK_RESPONSE_ACCEPT, nullptr);
+    gtk_window_set_destroy_with_parent(GTK_WINDOW(dlg), TRUE);
+
     if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT)
     {
         gchar* fn = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
@@ -1496,6 +1498,16 @@ on_state_changed(GtkComboBox*, gpointer user_data)
 
 
 static void
+reset_all_selections(GncPluginPageEstatePrivate* priv)
+{
+    for (int s = 0; s < 3; ++s)
+        priv->sec_tabs[s].selected_idx = -1;
+    priv->selected_ben_idx = -1;
+    priv->selected_ice_idx = -1;
+    priv->selected_contact_idx = -1;
+}
+
+static void
 on_sec_toggle(GtkCellRendererToggle*, gchar* path_str, gpointer user_data)
 {
     auto* pair = static_cast<std::pair<GncPluginPageEstatePrivate*, int>*>(user_data);
@@ -1517,7 +1529,23 @@ on_sec_toggle(GtkCellRendererToggle*, gchar* path_str, gpointer user_data)
                 it.completed_date = today_iso_date();
             else if (!it.done)
                 it.completed_date.clear();
+            if (sec == SEC_LEGAL)
+            {
+                it.sp1_status = it.status;
+                it.sp2_status = it.status;
+                if (it.done)
+                {
+                    if (it.sp1_date.empty()) it.sp1_date = it.completed_date;
+                    if (it.sp2_date.empty()) it.sp2_date = it.completed_date;
+                }
+                else
+                {
+                    it.sp1_date.clear();
+                    it.sp2_date.clear();
+                }
+            }
             tab.selected_idx = -1;
+
             refresh_section_store(priv, sec);
             update_progress_bars_and_triggers(priv);
             save_estate_state(priv, true);
@@ -1713,7 +1741,8 @@ on_sec_browse_doc_clicked(GtkButton*, gpointer user_data)
     auto* priv = pair->first;
     int sec = pair->second;
     auto& tab = priv->sec_tabs[sec];
-    browse_and_set_doc_path(tab.entry_doc);
+    browse_and_set_doc_path(tab.entry_doc, get_estate_parent_window(priv));
+
     if (tab.selected_idx >= 0 && tab.selected_idx < static_cast<gint>(priv->items.size()) && tab.entry_doc)
     {
         priv->items[tab.selected_idx].doc_path = gtk_entry_get_text(tab.entry_doc);
@@ -1911,7 +1940,8 @@ static void
 on_ben_browse_doc_clicked(GtkButton*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
-    browse_and_set_doc_path(priv->entry_ben_doc);
+    browse_and_set_doc_path(priv->entry_ben_doc, get_estate_parent_window(priv));
+
     if (priv->selected_ben_idx >= 0 && priv->selected_ben_idx < static_cast<gint>(priv->ben_rows.size()) && priv->entry_ben_doc)
     {
         priv->ben_rows[priv->selected_ben_idx].doc_path = gtk_entry_get_text(priv->entry_ben_doc);
@@ -2208,6 +2238,8 @@ on_ht_pull_planner_clicked(GtkButton*, gpointer user_data)
     };
     double trad = get_d("last_end_tax_deferred", -1.0);
     double roth = get_d("last_end_tax_free", -1.0);
+    double trad_real = get_d("last_end_tax_deferred_real", -1.0);
+    double roth_real = get_d("last_end_tax_free_real", -1.0);
     double hrate = get_d("heir_tax_rate", -1.0);
     if (trad < 0.0 && roth < 0.0)
     {
@@ -2224,10 +2256,15 @@ on_ht_pull_planner_clicked(GtkButton*, gpointer user_data)
     if (priv->lbl_status)
     {
         std::string msg = "Synced projected nominal horizon balances from Owl: Tax-Deferred "
-            + fmt_money_str(std::max(0.0, trad)) + ", Roth " + fmt_money_str(std::max(0.0, roth));
-
+            + fmt_money_str(std::max(0.0, trad));
+        if (trad_real >= 0.0)
+            msg += " (" + fmt_money_str(trad_real) + " today's $)";
+        msg += ", Roth " + fmt_money_str(std::max(0.0, roth));
+        if (roth_real >= 0.0)
+            msg += " (" + fmt_money_str(roth_real) + " today's $)";
         gtk_label_set_text(priv->lbl_status, msg.c_str());
     }
+
 }
 
 static void
@@ -2315,8 +2352,10 @@ on_load_estate_plan_clicked(GtkButton*, gpointer user_data)
             if (g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, &err) &&
                 load_estate_from_keyfile(priv, kf))
             {
+                reset_all_selections(priv);
                 update_state_labels(priv);
                 refresh_all_views(priv);
+
                 save_estate_state(priv, true);
                 if (priv->lbl_status)
                     gtk_label_set_text(priv->lbl_status, _("Loaded estate plan backup."));
@@ -2381,30 +2420,42 @@ on_export_html_clicked(GtkButton*, gpointer user_data)
                       << "<td><strong>" << html_escape(it.title) << "</strong></td>"
                       << "<td>" << html_escape(it.due_trigger) << "</td>"
                       << "<td>" << html_escape(it.owner_agent) << "</td>"
-                      << "<td>" << html_escape(it.completed_date) << "</td>"
-                      << "<td>" << html_escape(it.details);
-                    if (!it.doc_path.empty())
-                        f << "<br><em>Doc: " << html_escape(it.doc_path) << "</em>";
-                    f << "</td></tr>\n";
-                }
-                f << "</table>\n";
-            };
+                                  << "<td>" << html_escape(it.completed_date) << "</td>"
+                                  << "<td>" << html_escape(it.details);
+                              if (sec == SEC_LEGAL)
+                              {
+                                  f << "<br><em>Spouse 1: " << html_escape(it.sp1_status)
+                                    << (it.sp1_date.empty() ? "" : " (" + html_escape(it.sp1_date) + ")")
+                                    << " | Spouse 2: " << html_escape(it.sp2_status)
+                                    << (it.sp2_date.empty() ? "" : " (" + html_escape(it.sp2_date) + ")")
+                                    << "</em>";
+                              }
+                              if (!it.doc_path.empty())
+                                  f << "<br><em>Doc: " << html_escape(it.doc_path) << "</em>";
+                              f << "</td></tr>\n";
+                          }
+                          f << "</table>\n";
+                      };
 
-            emit_sec(SEC_LEGAL, "1. Core " + html_escape(st) + " Legal Documents");
+                      emit_sec(SEC_LEGAL, "1. Core " + html_escape(st) + " Legal Documents");
 
-            f << "<h2>2. Account Titling &amp; Beneficiary Audit</h2><table>"
-              << "<tr><th>Verified</th><th>Account / Asset</th><th>Approx. Value</th><th>Primary</th><th>Contingent / Structure</th><th>Re-Check Trigger</th><th>Date</th></tr>\n";
-            for (const auto& b : priv->ben_rows)
-            {
-                f << "<tr><td class='" << (b.verified ? "done" : "todo") << "'>"
-                  << (b.verified ? "&#x2714; Verified" : "&#x2610; Pending") << "</td>"
-                  << "<td><strong>" << html_escape(b.account_name) << "</strong></td>"
-                  << "<td>" << html_escape(b.approx_value) << "</td>"
-                  << "<td>" << html_escape(b.primary_beneficiary) << "</td>"
-                  << "<td>" << html_escape(b.contingent_structure) << "</td>"
-                  << "<td>" << html_escape(b.recheck_trigger) << "</td>"
-                  << "<td>" << html_escape(b.last_verified_date) << "</td></tr>\n";
-            }
+                      f << "<h2>2. Account Titling &amp; Beneficiary Audit</h2><table>"
+                        << "<tr><th>Verified</th><th>Account / Asset</th><th>Approx. Value</th><th>Primary</th><th>Contingent / Structure</th><th>Re-Check Trigger</th><th>Date</th><th>Notes / Doc</th></tr>\n";
+                      for (const auto& b : priv->ben_rows)
+                      {
+                          f << "<tr><td class='" << (b.verified ? "done" : "todo") << "'>"
+                            << (b.verified ? "&#x2714; Verified" : "&#x2610; Pending") << "</td>"
+                            << "<td><strong>" << html_escape(b.account_name) << "</strong></td>"
+                            << "<td>" << html_escape(b.approx_value) << "</td>"
+                            << "<td>" << html_escape(b.primary_beneficiary) << "</td>"
+                            << "<td>" << html_escape(b.contingent_structure) << "</td>"
+                            << "<td>" << html_escape(b.recheck_trigger) << "</td>"
+                            << "<td>" << html_escape(b.last_verified_date) << "</td>"
+                            << "<td>" << html_escape(b.notes)
+                            << (b.doc_path.empty() ? "" : "<br><em>Doc: " + html_escape(b.doc_path) + "</em>")
+                            << "</td></tr>\n";
+                      }
+
             f << "</table>\n";
 
             emit_sec(SEC_TAX, "3. Tax &amp; Inherited-Account Continuity Rules");
@@ -2543,7 +2594,8 @@ on_reset_defaults_clicked(GtkButton*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
     GtkWidget* dlg = gtk_dialog_new_with_buttons(
-        _("Load Estate Checklist Template"), nullptr, GTK_DIALOG_MODAL,
+        _("Load Estate Checklist Template"), get_estate_parent_window(priv),
+        static_cast<GtkDialogFlags>(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT),
         _("_Cancel"), GTK_RESPONSE_CANCEL,
         _("Generic US Template"), 1,
         _("Florida Template"), 2,
@@ -2559,6 +2611,7 @@ on_reset_defaults_clicked(GtkButton*, gpointer user_data)
     if (resp == 2)
     {
         populate_default_florida_checklist(priv);
+        reset_all_selections(priv);
         refresh_all_views(priv);
         save_estate_state(priv, true);
         if (priv->lbl_status)
@@ -2567,7 +2620,9 @@ on_reset_defaults_clicked(GtkButton*, gpointer user_data)
     else if (resp == 1)
     {
         populate_generic_us_template(priv, selected_state_name(priv));
+        reset_all_selections(priv);
         refresh_all_views(priv);
+
         save_estate_state(priv, true);
         if (priv->lbl_status)
             gtk_label_set_text(priv->lbl_status, _("Loaded Generic US Estate template."));
@@ -3524,9 +3579,12 @@ show_estate_help_dialog(GtkWindow* parent)
         "2. AUTOMATIC SAVING, TEMPLATES & EXPORTS\n"
         "   • Auto-Save: Every checkbox toggle, edit, and tab close automatically\n"
         "     saves to ~/.local/share/gnucash/estate-plan.conf and the book state.\n"
-        "   • Audit Complete (Today): Stamps today's ISO date on Last Audit Date\n"
-        "     and all verified beneficiary rows.\n"
-        "   • Load Template...: Switch between the Florida Estate & Continuity\n"
+        " • Audit Complete (Today): Stamps today's ISO date on Last Audit Date\n"
+        "   and all verified beneficiary rows.\n"
+        " • Save Plan... / Load Plan... (.estateplan): Export or restore a\n"
+        "   0600-permission backup of your checklist, audits, contacts, and settings.\n"
+        " • Load Template...: Switch between the Florida Estate & Continuity\n"
+
         "     template or a state-neutral Generic US template for your chosen state.\n"
         "   • Export Binder Report (HTML): Generates a printable binder report\n"
         "     for your physical fireproof safe (open in browser and press Ctrl+P).\n"
@@ -3577,8 +3635,10 @@ show_estate_help_dialog(GtkWindow* parent)
         "HEIR 10-YEAR TAX ESTIMATOR & ASK ESTATE AI\n"
         "============================================================\n\n"
         "7. HEIR 10-YR TAX TAB (SECURE ACT)\n"
-        "   • Models the 10-year inherited Traditional IRA vs. Roth distribution\n"
-        "     schedule (Even 10-Year Spread vs. Year-10 Lump Sum) and per-heir\n"
+        " • Models the 10-year inherited Traditional IRA vs. Roth distribution\n"
+        "   schedule (Even 10-Year Spread, Year-10 Lump Sum, or SECURE 2.0\n"
+        "   Post-RBD Annual RMDs + Year-10 Balloon) and per-heir\n"
+
         "     after-tax inheritance.\n"
         "   • Pull IRA/401k/Roth from GnuCash Book: Sums current book retirement\n"
         "     accounts.\n"

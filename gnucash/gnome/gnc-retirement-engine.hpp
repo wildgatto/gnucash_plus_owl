@@ -431,14 +431,16 @@ TaxBucket bucket_from_label(const std::string& label,
 std::string serialize_plan_ini(
     const PlanInput& input,
     const std::vector<std::pair<std::string, TaxBucket>>& account_overrides = {},
-    const std::vector<std::string>& excluded_accounts = {});
+    const std::vector<std::string>& excluded_accounts = {},
+    const std::vector<std::string>& spouse_owned_accounts = {});
 
 /** Deserialize PlanInput, account bucket overrides, and optional excluded accounts from an INI-format string. */
 bool deserialize_plan_ini(
     const std::string& ini_text,
     PlanInput& out_input,
     std::vector<std::pair<std::string, TaxBucket>>& out_overrides,
-    std::vector<std::string>* out_excluded = nullptr);
+    std::vector<std::string>* out_excluded = nullptr,
+    std::vector<std::string>* out_spouse_owned = nullptr);
 
 /** Export the year-by-year projection schedule to RFC-4180 CSV text. */
 std::string export_schedule_csv(const PlanInput& input,
@@ -447,7 +449,10 @@ std::string export_schedule_csv(const PlanInput& input,
 
 /** Export a self-contained, print-ready HTML retirement report (with embedded SVG chart). */
 std::string export_report_html(const PlanInput& input,
-                               const PlanResult& result);
+                               const PlanResult& result,
+                               const std::vector<StressScenarioResult>* precomputed_stress = nullptr,
+                               const HistoricalSummary* precomputed_historical = nullptr);
+
 
 enum class AiProvider
 {

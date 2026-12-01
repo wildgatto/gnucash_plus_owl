@@ -581,9 +581,10 @@ process_bank_transaction(Transaction *transaction, Account *import_account,
     {
         const char *num_value =
             strcasecmp (data->reference_number, "null") == 0 ? "" :
-            data->check_number;
+            data->reference_number;
         gnc_set_num_action(transaction, split, num_value, NULL);
     }
+
     /* Also put the ofx transaction's memo in the
      * split's memo field */
     if (data->memo_valid)

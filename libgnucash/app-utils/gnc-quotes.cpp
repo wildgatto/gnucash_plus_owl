@@ -196,9 +196,10 @@ m_version{}, m_sources{}, m_env{boost::this_process::environment()}
     {
         std::string err{bl::translate("Finance::Quote check returned error ")};
         for(const auto& err_line : errors)
-            err += err.empty() ? "" : err_line + "\n";
+            err += err_line.empty() ? "" : err_line + "\n";
         throw(GncQuoteSourceError(err));
     }
+
     auto version{sources.front()};
     if (version.empty())
     {
@@ -525,9 +526,10 @@ get_quotes(const std::string& json_str, const std::unique_ptr<GncQuoteSource>& q
         std::string err_str;
         for (const auto& line: errors)
         {
-            if (line == "invalid_json\n")
+            if (line == "invalid_json" || line == "invalid_json\n")
                 PERR("Finanace Quote Wrapper was unable to parse %s",
                      json_str.c_str());
+
             err_str += parse_quotesource_error(line);
         }
         throw(GncQuoteException(err_str));
@@ -891,7 +893,8 @@ show_gnucash_quote(const bpt::ptree& comm_pt)
     outline(C_("Finance::Quote", "currency: "),  comm_pt.get<char>("currency", miss), ptr, reqd);
     auto last{comm_pt.get<char>("last", "")};
     auto nav{comm_pt.get<char>("nav", "")};
-    auto price{comm_pt.get<char>("nav", "")};
+    auto price{comm_pt.get<char>("price", "")};
+
     auto no_price{last.empty() && nav.empty() && price.empty()};
 //Translators: The quote is for the most recent trade on the exchange
     outline(C_("Finance::Quote", "last: "),  no_price ? miss_str : last, dptr, "");
@@ -982,10 +985,11 @@ static std::string
 parse_quotesource_error(const std::string& line)
 {
     std::string err_str;
-    if (line == "invalid_json\n")
+    if (line == "invalid_json" || line == "invalid_json\n")
     {
         err_str += _("GnuCash submitted invalid json to Finance::Quote. The details were logged.");
     }
+
     else if (line.substr(0, 15) == "missing_modules")
     {
         PERR("Missing Finance::Quote Dependencies: %s",

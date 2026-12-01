@@ -656,16 +656,17 @@ PlanResult simulate_with_returns(const PlanInput& input,
             else
             {
                 double need = -amt;
-                if (ev.bucket == TaxBucket::TaxFree)          need -= draw_roth(need);
-                else if (ev.bucket == TaxBucket::HSA)         need -= draw_hsa(need);
-                else if (ev.bucket == TaxBucket::TaxDeferred) { double td = std::min(bal_def, need); bal_def -= td; w_def += td; need -= td; }
-                else                                          need -= draw_taxable(need);
+                if (ev.bucket == TaxBucket::TaxFree) need -= draw_roth(need);
+                else if (ev.bucket == TaxBucket::HSA) need -= draw_hsa(need);
+                else if (ev.bucket == TaxBucket::TaxDeferred) need -= draw_deferred(need);
+                else need -= draw_taxable(need);
 
                 if (need > 1.0) need -= draw_taxable(need);
-                if (need > 1.0) { double td = std::min(bal_def, need); bal_def -= td; w_def += td; need -= td; }
+                if (need > 1.0) need -= draw_deferred(need);
                 if (need > 1.0) need -= draw_hsa(need);
                 if (need > 1.0) need -= draw_roth(need);
                 if (need > 1.0) { yp.shortfall = true; any_shortfall = true; }
+
             }
         }
 
@@ -690,7 +691,8 @@ PlanResult simulate_with_returns(const PlanInput& input,
 
         if (retired && input.enable_guardrails && annual_spending_real * spend_mult > 0.0)
         {
-            double port_total = bal_tax + bal_def + bal_roth + bal_hsa;
+            double port_total = bal_tax + bal_def + bal_def_sp + bal_roth + bal_hsa;
+
             double base_need = std::max(0.0, annual_spending_real * spend_mult * guardrail_mult * inf - (ss + pension + tips));
             double cur_wr = (port_total > 1.0) ? (base_need / port_total) : 1.0;
             if (cur_wr > input.guardrail_upper_wr && (input.horizon_age - age) > 5)
@@ -1131,8 +1133,11 @@ SensitivityMatrix run_sensitivity_matrix(
     const double ret_deltas[5] = { -0.02, -0.01, 0.0, 0.01, 0.02 };
     const double sp_mults[5] = { 0.85, 0.925, 1.00, 1.075, 1.15 };
 
+    const double base_ret = input.enable_glide_path
+        ? glide_path_return_vol(input, input.retirement_age).first
+        : input.nominal_return;
     for (double d : ret_deltas)
-        mat.return_rates.push_back(std::max(0.0, input.nominal_return + d));
+        mat.return_rates.push_back(std::max(0.0, base_ret + d));
     for (double m : sp_mults)
         mat.spending_levels.push_back(std::max(0.0, base_spending_real * m));
 
@@ -1140,7 +1145,13 @@ SensitivityMatrix run_sensitivity_matrix(
     for (size_t r = 0; r < 5; ++r)
     {
         PlanInput mod = input;
-        mod.nominal_return = mat.return_rates[r];
+        mod.nominal_return = std::max(0.0, input.nominal_return + ret_deltas[r]);
+        if (mod.enable_glide_path)
+        {
+            mod.equity_return = std::max(0.0, input.equity_return + ret_deltas[r]);
+            mod.bond_return   = std::max(0.0, input.bond_return + ret_deltas[r]);
+        }
+
         for (size_t c = 0; c < 5; ++c)
         {
             PlanResult pr = simulate_plan(mod, strategy, ss_claim_age, mat.spending_levels[c], sp_ss);
@@ -1612,7 +1623,9 @@ bool parse_bool(const std::string& v, bool fallback)
 std::string serialize_plan_ini(
     const PlanInput& input,
     const std::vector<std::pair<std::string, TaxBucket>>& account_overrides,
-    const std::vector<std::string>& excluded_accounts)
+    const std::vector<std::string>& excluded_accounts,
+    const std::vector<std::string>& spouse_owned_accounts)
+
 {
     std::ostringstream oss;
     oss.imbue(std::locale::classic());
@@ -1715,24 +1728,33 @@ std::string serialize_plan_ini(
         for (const auto& kv : account_overrides)
             oss << kv.first << "=" << bucket_label(kv.second) << "\n";
     }
-    if (!excluded_accounts.empty())
-    {
-        oss << "\n[AccountExcluded]\n";
-        for (const auto& name : excluded_accounts)
-            oss << name << "=true\n";
+        if (!excluded_accounts.empty())
+        {
+            oss << "\n[AccountExcluded]\n";
+            for (const auto& name : excluded_accounts)
+                oss << name << "=true\n";
+        }
+        if (!spouse_owned_accounts.empty())
+        {
+            oss << "\n[AccountOwners]\n";
+            for (const auto& name : spouse_owned_accounts)
+                oss << name << "=Spouse\n";
+        }
+        return oss.str();
     }
-    return oss.str();
-}
 
-bool deserialize_plan_ini(
-    const std::string& ini_text,
-    PlanInput& out_input,
-    std::vector<std::pair<std::string, TaxBucket>>& out_overrides,
-    std::vector<std::string>* out_excluded)
-{
-    PlanInput in = out_input;
-    std::vector<std::pair<std::string, TaxBucket>> overrides;
-    std::vector<std::string> excluded;
+    bool deserialize_plan_ini(
+        const std::string& ini_text,
+        PlanInput& out_input,
+        std::vector<std::pair<std::string, TaxBucket>>& out_overrides,
+        std::vector<std::string>* out_excluded,
+        std::vector<std::string>* out_spouse_owned)
+    {
+        PlanInput in = out_input;
+        std::vector<std::pair<std::string, TaxBucket>> overrides;
+        std::vector<std::string> excluded;
+        std::vector<std::string> spouse_owned;
+
     std::istringstream iss(ini_text);
     iss.imbue(std::locale::classic());
 
@@ -1770,6 +1792,15 @@ bool deserialize_plan_ini(
                 excluded.push_back(key);
             continue;
         }
+
+        if (section == "accountowners")
+        {
+            std::string lv = to_lower(val);
+            if (!key.empty() && (lv == "spouse" || lv == "true" || lv == "1"))
+                spouse_owned.push_back(key);
+            continue;
+        }
+
 
         if (section == "events")
         {
@@ -1895,7 +1926,7 @@ bool deserialize_plan_ini(
         }
     }
 
-    if (!saw_plan_key && overrides.empty() && excluded.empty())
+    if (!saw_plan_key && overrides.empty() && excluded.empty() && spouse_owned.empty())
         return false;
 
     in.retirement_age = std::max(in.current_age, in.retirement_age);
@@ -1906,7 +1937,10 @@ bool deserialize_plan_ini(
     out_overrides = std::move(overrides);
     if (out_excluded)
         *out_excluded = std::move(excluded);
+    if (out_spouse_owned)
+        *out_spouse_owned = std::move(spouse_owned);
     return true;
+
 }
 
 std::string export_schedule_csv(const PlanInput& input,
@@ -1920,8 +1954,9 @@ std::string export_schedule_csv(const PlanInput& input,
     oss << "Year,Age,Retired,EndTotal,EndTaxable,EndTaxDeferred,EndRoth,EndHSA,"
            "Contributions,SSIncome,PensionIncome,RMD,RothConversion,"
            "WithdrawTaxable,WithdrawTaxDeferred,WithdrawRoth,WithdrawHSA,"
-           "OrdinaryTax,LTCGTax,NIIT,StateTax,IRMAA,ACAPremium,TotalTax,"
+           "OrdinaryTax,LTCGTax,NIIT,StateTax,IRMAA,ACAPremium,EarlyPenalty,TotalTax,"
            "NetSpending,Shortfall,LumpSumNet,RMDReinvested,GuaranteedFloor,FloorSurplusDeficit,MarginalBracketPct,IRMAATier\n";
+
 
     for (size_t i = 0; i < result.schedule.size(); ++i)
     {
@@ -1953,7 +1988,9 @@ std::string export_schedule_csv(const PlanInput& input,
             << (yp.state_tax / div) << ","
             << (yp.irmaa_surcharge / div) << ","
             << (yp.aca_premium / div) << ","
+            << (yp.early_withdrawal_penalty / div) << ","
             << (yp.total_tax / div) << ","
+
             << (yp.net_spending_nominal / div) << ","
             << (yp.shortfall ? 1 : 0) << ","
             << (yp.lump_sum_net / div) << ","
@@ -2001,7 +2038,10 @@ std::vector<SsBreakEvenRow> compute_ss_breakeven(const PlanInput& input)
 }
 
 std::string export_report_html(const PlanInput& input,
-                               const PlanResult& result)
+                               const PlanResult& result,
+                               const std::vector<StressScenarioResult>* precomputed_stress,
+                               const HistoricalSummary* precomputed_historical)
+
 {
     std::ostringstream oss;
     oss.imbue(std::locale::classic());
@@ -2137,9 +2177,13 @@ std::string export_report_html(const PlanInput& input,
         << " &bull; <b>P90:</b> " << fmt_d(result.monte_carlo.p90_end_real)
         << "</div>";
 
-    auto stress = run_sequence_stress_tests(
-        input, result.chosen_strategy, result.chosen_ss_age,
-        result.sustainable_spending_real, result.chosen_spouse_ss_age);
+    std::vector<StressScenarioResult> stress_owned;
+    const auto& stress = (precomputed_stress && !precomputed_stress->empty())
+        ? *precomputed_stress
+        : (stress_owned = run_sequence_stress_tests(
+               input, result.chosen_strategy, result.chosen_ss_age,
+               result.sustainable_spending_real, result.chosen_spouse_ss_age));
+
     oss << "<table><thead><tr><th>Sequence Stress Scenario</th><th>Status</th><th>Min Spend/yr</th><th>Final Bequest</th><th>Shortfall Yrs</th></tr></thead><tbody>";
     for (const auto& s : stress)
     {
@@ -2152,10 +2196,14 @@ std::string export_report_html(const PlanInput& input,
     }
     oss << "</tbody></table>";
 
-    auto hist = run_historical_backtests(
-        input, result.chosen_strategy, result.chosen_ss_age,
-        result.sustainable_spending_real, result.chosen_spouse_ss_age);
+    HistoricalSummary hist_owned;
+    const auto& hist = (precomputed_historical && precomputed_historical->total_cycles > 0)
+        ? *precomputed_historical
+        : (hist_owned = run_historical_backtests(
+               input, result.chosen_strategy, result.chosen_ss_age,
+               result.sustainable_spending_real, result.chosen_spouse_ss_age));
     oss << "<div style=\"font-size:12px;color:#475569;margin:12px 0 6px;\">"
+
         << "<b>Historical Market Backtests (1928–2024):</b> "
         << std::fixed << std::setprecision(1) << (hist.rolling_success_rate * 100.0)
         << "% success across " << hist.total_cycles << " rolling cycles</div>"
@@ -2335,9 +2383,12 @@ std::string build_ai_plan_summary(const PlanInput& input,
         << ", State: " << state_code(input.state) << "\n";
     oss << "Initial Buckets ($): Taxable=" << input.initial_balances.taxable
         << " (basis_pct=" << std::setprecision(2) << input.taxable_basis_pct << std::setprecision(0) << ")"
-        << ", TaxDeferred=" << input.initial_balances.tax_deferred
-        << ", Roth=" << input.initial_balances.tax_free
+        << ", TaxDeferred=" << input.initial_balances.tax_deferred;
+    if (input.initial_balances.spouse_tax_deferred > 0.0)
+        oss << ", SpouseTaxDeferred=" << input.initial_balances.spouse_tax_deferred;
+    oss << ", Roth=" << input.initial_balances.tax_free
         << ", HSA=" << input.initial_balances.hsa << "\n";
+
     oss << "Objective: " << (input.objective == PlanObjective::MaximizeSpending ? "Maximize Spending" : "Maximize Bequest")
         << ", TargetSpend=$" << input.target_annual_spending
         << ", TargetBequest=$" << input.target_bequest << "\n";

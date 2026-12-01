@@ -293,7 +293,10 @@ struct GncPluginPageRetirementPrivate
     std::string last_plan_path;
     PlanInput last_input;
     PlanResult last_result;
+    std::vector<StressScenarioResult> last_stress;
+    HistoricalSummary last_historical;
     bool has_snapshot = false;
+
     PlanInput snap_input;
     PlanResult snap_result;
 
@@ -375,7 +378,10 @@ gnc_plugin_page_retirement_init(GncPluginPageRetirement* page)
     new (&priv->last_plan_path) std::string();
     new (&priv->last_input) PlanInput();
     new (&priv->last_result) PlanResult();
+    new (&priv->last_stress) std::vector<StressScenarioResult>();
+    new (&priv->last_historical) HistoricalSummary();
     new (&priv->snap_input) PlanInput();
+
     new (&priv->snap_result) PlanResult();
     new (&priv->ai_suggested_input) PlanInput();
     new (&priv->ai_chat_history) std::vector<std::pair<std::string, std::string>>();
@@ -393,7 +399,10 @@ gnc_plugin_page_retirement_finalize(GObject* object)
     priv->last_plan_path.~basic_string();
     priv->last_input.~PlanInput();
     priv->last_result.~PlanResult();
+    priv->last_stress.~vector();
+    priv->last_historical.~HistoricalSummary();
     priv->snap_input.~PlanInput();
+
     priv->snap_result.~PlanResult();
     priv->ai_suggested_input.~PlanInput();
     priv->ai_chat_history.~vector();
@@ -1005,12 +1014,23 @@ collect_excluded_accounts(const GncPluginPageRetirementPrivate* priv)
     return out;
 }
 
+static std::vector<std::string>
+collect_spouse_owned_accounts(const GncPluginPageRetirementPrivate* priv)
+{
+    std::vector<std::string> out;
+    for (const auto& a : priv->accounts)
+        if (a.spouse_owned)
+            out.push_back(a.full_name);
+    return out;
+}
+
 static void
 apply_account_overrides_to_ui(GncPluginPageRetirementPrivate* priv,
                               const std::vector<std::pair<std::string, TaxBucket>>& overrides,
-                              const std::vector<std::string>& excluded = {})
+                              const std::vector<std::string>& excluded = {},
+                              const std::vector<std::string>& spouse_owned = {})
 {
-    if (overrides.empty() && excluded.empty())
+    if (overrides.empty() && excluded.empty() && spouse_owned.empty())
         return;
     for (auto& a : priv->accounts)
     {
@@ -1031,9 +1051,22 @@ apply_account_overrides_to_ui(GncPluginPageRetirementPrivate* priv,
                 break;
             }
         }
+        if (!spouse_owned.empty())
+        {
+            a.spouse_owned = false;
+            for (const auto& sp : spouse_owned)
+            {
+                if (a.full_name == sp)
+                {
+                    a.spouse_owned = true;
+                    break;
+                }
+            }
+        }
     }
     sync_acct_store_from_accounts(priv);
 }
+
 
 static constexpr const char* STATE_GROUP_PLAN = "RetirementPlanner";
 static constexpr const char* STATE_GROUP_ACCTS = "RetirementPlannerAccounts";
@@ -1415,8 +1448,10 @@ save_state_to_book(GncPluginPageRetirementPrivate* priv, bool flush_to_disk = tr
         const auto& a = priv->accounts[i];
         char akey[32];
         std::snprintf(akey, sizeof(akey), "acct_%zu", i);
-        std::string aval = std::string(a.included ? "1" : "0") + "|" + bucket_label(a.bucket) + "|" + a.full_name;
+        std::string aval = std::string(a.included ? "1" : "0") + "|" + bucket_label(a.bucket) + "|"
+            + (a.spouse_owned ? "Spouse" : "Primary") + "|" + a.full_name;
         g_key_file_set_string(state, STATE_GROUP_ACCTS, akey, aval.c_str());
+
 
         if (!a.included)
         {
@@ -1614,13 +1649,15 @@ load_state_from_book(GncPluginPageRetirementPrivate* priv)
                 PlanInput file_in = in;
                 std::vector<std::pair<std::string, TaxBucket>> file_ov;
                 std::vector<std::string> file_ex;
-                if (deserialize_plan_ini(std::string(contents, length), file_in, file_ov, &file_ex))
+                std::vector<std::string> file_sp;
+                if (deserialize_plan_ini(std::string(contents, length), file_in, file_ov, &file_ex, &file_sp))
                 {
                     priv->last_plan_path = last_path;
                     loaded_owlplan = true;
                     apply_plan_input_to_ui(priv, file_in);
-                    apply_account_overrides_to_ui(priv, file_ov, file_ex);
+                    apply_account_overrides_to_ui(priv, file_ov, file_ex, file_sp);
                 }
+
                 g_free(contents);
             }
         }
@@ -1643,6 +1680,7 @@ load_state_from_book(GncPluginPageRetirementPrivate* priv)
         gchar** keys = g_key_file_get_keys(state, STATE_GROUP_ACCTS, &nkeys, nullptr);
         std::vector<std::pair<std::string, TaxBucket>> overrides;
         std::vector<std::string> excluded;
+        std::vector<std::string> spouse_owned;
         for (gsize i = 0; keys && i < nkeys; ++i)
         {
             gchar* val = g_key_file_get_string(state, STATE_GROUP_ACCTS, keys[i], nullptr);
@@ -1657,10 +1695,25 @@ load_state_from_book(GncPluginPageRetirementPrivate* priv)
                     {
                         bool inc = (s.substr(0, p1) != "0");
                         TaxBucket tb = bucket_from_label(s.substr(p1 + 1, p2 - p1 - 1));
-                        std::string name = s.substr(p2 + 1);
+                        size_t p3 = s.find('|', p2 + 1);
+                        std::string name;
+                        bool is_sp = false;
+                        if (p3 != std::string::npos)
+                        {
+                            std::string owner_tok = s.substr(p2 + 1, p3 - p2 - 1);
+                            if (owner_tok == "Spouse" || owner_tok == "Primary")
+                            {
+                                is_sp = (owner_tok == "Spouse");
+                                name = s.substr(p3 + 1);
+                            }
+                        }
+                        if (name.empty())
+                            name = s.substr(p2 + 1);
                         overrides.emplace_back(name, tb);
                         if (!inc)
                             excluded.push_back(name);
+                        if (is_sp)
+                            spouse_owned.push_back(name);
                     }
                 }
                 else
@@ -1671,7 +1724,8 @@ load_state_from_book(GncPluginPageRetirementPrivate* priv)
             }
         }
         g_strfreev(keys);
-        apply_account_overrides_to_ui(priv, overrides, excluded);
+        apply_account_overrides_to_ui(priv, overrides, excluded, spouse_owned);
+
     }
 
     if (!loaded_owlplan && g_key_file_has_group(state, STATE_GROUP_EXCLUDED))
@@ -1775,21 +1829,29 @@ apply_planner_results_to_ui(GncPluginPageRetirementPrivate* priv, PlannerTaskPay
     const PlanInput& in = payload.input;
     priv->last_input = in;
     priv->last_result = std::move(payload.result);
+    priv->last_stress = payload.stress;
+    priv->last_historical = payload.historical;
     const PlanResult& res = priv->last_result;
 
     if (priv->btn_run)
         gtk_widget_set_sensitive(priv->btn_run, TRUE);
 
-
     if (GKeyFile* st = gnc_state_get_current())
     {
         if (!res.schedule.empty())
         {
+            const double end_inf = std::pow(1.0 + in.inflation,
+                static_cast<double>(res.schedule.size() > 0 ? res.schedule.size() - 1 : 0));
             g_key_file_set_double(st, STATE_GROUP_PLAN, "last_end_tax_deferred", res.schedule.back().end_tax_deferred);
             g_key_file_set_double(st, STATE_GROUP_PLAN, "last_end_tax_free", res.schedule.back().end_tax_free);
+            g_key_file_set_double(st, STATE_GROUP_PLAN, "last_end_tax_deferred_real",
+                                  res.schedule.back().end_tax_deferred / std::max(1.0, end_inf));
+            g_key_file_set_double(st, STATE_GROUP_PLAN, "last_end_tax_free_real",
+                                  res.schedule.back().end_tax_free / std::max(1.0, end_inf));
         }
         g_key_file_set_double(st, STATE_GROUP_PLAN, "heir_tax_rate", in.heir_tax_rate);
     }
+
 
     if (in.objective == PlanObjective::MaximizeSpending)
     {
@@ -2050,7 +2112,8 @@ apply_planner_results_to_ui(GncPluginPageRetirementPrivate* priv, PlannerTaskPay
             }
             case ChartMode::TaxAndHealthcare:
                 return (yp.ordinary_tax + yp.ltcg_tax + yp.niit_tax +
-                        yp.state_tax + yp.irmaa_surcharge + yp.aca_premium) / div;
+                        yp.state_tax + yp.irmaa_surcharge + yp.aca_premium + yp.early_withdrawal_penalty) / div;
+
         }
         return 0.0;
     };
@@ -2198,9 +2261,11 @@ apply_planner_results_to_ui(GncPluginPageRetirementPrivate* priv, PlannerTaskPay
             {
                 draw_seg(yp.ordinary_tax,               0.85, 0.22, 0.22);
                 draw_seg(yp.ltcg_tax + yp.niit_tax,     0.72, 0.20, 0.55);
-                draw_seg(yp.state_tax,                  0.42, 0.35, 0.78);
-                draw_seg(yp.irmaa_surcharge,            0.90, 0.45, 0.10);
-                draw_seg(yp.aca_premium,                0.10, 0.65, 0.68);
+                draw_seg(yp.state_tax, 0.42, 0.35, 0.78);
+                draw_seg(yp.irmaa_surcharge, 0.90, 0.45, 0.10);
+                draw_seg(yp.aca_premium, 0.10, 0.65, 0.68);
+                draw_seg(yp.early_withdrawal_penalty, 0.95, 0.72, 0.15);
+
             }
 
             if (i == 0 || i == n - 1 || (yp.age % 5 == 0))
@@ -2259,24 +2324,27 @@ apply_planner_results_to_ui(GncPluginPageRetirementPrivate* priv, PlannerTaskPay
         items = {
             { "Fed Ord",     0.85, 0.22, 0.22 },
             { "LTCG+NIIT",   0.72, 0.20, 0.55 },
-            { "State Tax",   0.42, 0.35, 0.78 },
-            { "IRMAA",       0.90, 0.45, 0.10 },
-            { "ACA (<65)",   0.10, 0.65, 0.68 },
-        };
-    }
+            { "State Tax", 0.42, 0.35, 0.78 },
+            { "IRMAA", 0.90, 0.45, 0.10 },
+            { "ACA (<65)", 0.10, 0.65, 0.68 },
+            { "Early Pen", 0.95, 0.72, 0.15 },
+            };
+            }
 
-    double lx = pad_l;
-    for (const auto& it : items)
-    {
-        cairo_set_source_rgba(cr, it.r, it.g, it.b, 0.9);
-        cairo_rectangle(cr, lx, 10.0, 12.0, 12.0);
-        cairo_fill(cr);
-        cairo_set_source_rgba(cr, fg_color.red, fg_color.green, fg_color.blue, 0.9);
-        cairo_set_font_size(cr, 11.5);
-        cairo_move_to(cr, lx + 17.0, 20.0);
-        cairo_show_text(cr, it.name);
-        lx += 118.0;
-    }
+            double lx = pad_l;
+            const double lstep = (items.size() > 5) ? 98.0 : 118.0;
+            for (const auto& it : items)
+            {
+                cairo_set_source_rgba(cr, it.r, it.g, it.b, 0.9);
+                cairo_rectangle(cr, lx, 10.0, 12.0, 12.0);
+                cairo_fill(cr);
+                cairo_set_source_rgba(cr, fg_color.red, fg_color.green, fg_color.blue, 0.9);
+                cairo_set_font_size(cr, 11.5);
+                cairo_move_to(cr, lx + 17.0, 20.0);
+                cairo_show_text(cr, it.name);
+                lx += lstep;
+            }
+
 
     // Hover crosshair & tooltip overlay
     if (priv->chart_hover_idx >= 0 && priv->chart_hover_idx < static_cast<int>(n))
@@ -2352,9 +2420,12 @@ apply_planner_results_to_ui(GncPluginPageRetirementPrivate* priv, PlannerTaskPay
             add_line("Fed Ord",   yp.ordinary_tax / div);
             add_line("LTCG+NIIT", (yp.ltcg_tax + yp.niit_tax) / div);
             add_line("State Tax", yp.state_tax / div);
-            add_line("IRMAA",     yp.irmaa_surcharge / div);
+            add_line("IRMAA", yp.irmaa_surcharge / div);
             add_line("ACA (<65)", yp.aca_premium / div);
+            if (yp.early_withdrawal_penalty > 0.5)
+                add_line("Early Penalty", yp.early_withdrawal_penalty / div);
             add_line("Total Tax", yp.total_tax / div);
+
         }
 
         cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
@@ -2458,11 +2529,11 @@ static void
 on_refresh_accounts_clicked(GtkButton*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageRetirementPrivate*>(user_data);
-    struct SavedAcct { std::string name; TaxBucket bucket; bool included; };
+    struct SavedAcct { std::string name; TaxBucket bucket; bool included; bool spouse_owned; };
     std::vector<SavedAcct> saved;
     saved.reserve(priv->accounts.size());
     for (const auto& a : priv->accounts)
-        saved.push_back({a.full_name, a.bucket, a.included});
+        saved.push_back({a.full_name, a.bucket, a.included, a.spouse_owned});
 
     refresh_accounts_from_book(priv);
     for (auto& a : priv->accounts)
@@ -2473,10 +2544,12 @@ on_refresh_accounts_clicked(GtkButton*, gpointer user_data)
             {
                 a.bucket = s.bucket;
                 a.included = s.included;
+                a.spouse_owned = s.spouse_owned;
                 break;
             }
         }
     }
+
     sync_acct_store_from_accounts(priv);
     save_state_to_book(priv);
     run_planner(priv);
@@ -3584,7 +3657,9 @@ on_export_html_clicked(GtkWidget*, gpointer user_data)
     if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT)
     {
         gchar* filename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
-        std::string html = export_report_html(priv->last_input, priv->last_result);
+        std::string html = export_report_html(priv->last_input, priv->last_result,
+                                              &priv->last_stress, &priv->last_historical);
+
         GError* err = nullptr;
         if (!g_file_set_contents(filename, html.c_str(), static_cast<gssize>(html.size()), &err))
         {
@@ -3623,7 +3698,9 @@ on_save_plan_clicked(GtkWidget*, gpointer user_data)
         gchar* filename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
         std::string ini = serialize_plan_ini(read_plan_input_from_ui(priv),
                                              collect_account_overrides(priv),
-                                             collect_excluded_accounts(priv));
+                                             collect_excluded_accounts(priv),
+                                             collect_spouse_owned_accounts(priv));
+
         GError* err = nullptr;
         if (!g_file_set_contents(filename, ini.c_str(), static_cast<gssize>(ini.size()), &err))
         {
@@ -3668,14 +3745,16 @@ on_load_plan_clicked(GtkWidget*, gpointer user_data)
             PlanInput loaded = read_plan_input_from_ui(priv);
             std::vector<std::pair<std::string, TaxBucket>> overrides;
             std::vector<std::string> excluded;
-            if (deserialize_plan_ini(std::string(contents, length), loaded, overrides, &excluded))
+            std::vector<std::string> spouse_owned;
+            if (deserialize_plan_ini(std::string(contents, length), loaded, overrides, &excluded, &spouse_owned))
             {
                 priv->last_plan_path = filename;
                 apply_plan_input_to_ui(priv, loaded);
-                apply_account_overrides_to_ui(priv, overrides, excluded);
+                apply_account_overrides_to_ui(priv, overrides, excluded, spouse_owned);
                 save_state_to_book(priv);
                 run_planner(priv);
             }
+
             else
             {
                 show_error_dialog(parent, _("Selected file is not a valid retirement plan."));
@@ -4033,7 +4112,9 @@ on_owner_edited(GtkCellRendererText*, gchar* path_str, gchar* new_text, gpointer
             priv->accounts[static_cast<size_t>(orig_idx)].spouse_owned = is_sp;
         gtk_list_store_set(priv->acct_store, &child_iter, ACCT_COL_OWNER_STR, is_sp ? "Spouse" : "Primary", -1);
         update_bucket_summary_label(priv);
+        save_state_to_book(priv);
         run_planner(priv);
+
     }
     gtk_tree_path_free(sort_path);
 }
