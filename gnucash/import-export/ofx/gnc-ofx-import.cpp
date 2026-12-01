@@ -1303,47 +1303,88 @@ runMatcher (ofx_info* info, char * selected_filename, gboolean go_to_next_file)
      */
     info->num_trans_processed = 0;
 
-    gnc_window_show_progress (_("Removing duplicate transactions…"), 100);
-
-    // Add transactions, but verify that there isn't one that was
-    // already added with identical amounts and date, and a different
-    // account. To do that, create a hash table whose key is a hash of
-    // amount and date, and whose value is the account in which they
-    // appear.
-    for(GList* node = info->trans_list; node; node=node->next)
+    struct UiPumpGuard
     {
-        auto trans = static_cast<Transaction*>(node->data);
-        Split* split = xaccTransGetSplit (trans, 0);
-        Account* account = xaccSplitGetAccount (split);
-        auto date_amount_key = make_date_amount_key (split);
-
-        auto it = trans_map.find (date_amount_key);
-        if (it != trans_map.end() && it->second != account)
+        GtkWidget* parent_w;
+        explicit UiPumpGuard(GtkWindow* w) : parent_w(w ? GTK_WIDGET(w) : nullptr)
         {
-            if (qof_log_check (G_LOG_DOMAIN, QOF_LOG_DEBUG))
+            if (parent_w)
             {
-                // There is a transaction with identical amounts and
-                // dates, but a different account.  That's a potential
-                // transfer so process this transaction in a later call.
-                gchar *name1 = gnc_account_get_full_name (account);
-                gchar *name2 = gnc_account_get_full_name (it->second);
-                gchar *amtstr = gnc_numeric_to_string (xaccSplitGetAmount (split));
-                gchar *datestr = qof_print_date (xaccTransGetDate (trans));
-                DEBUG ("Potential transfer %s %s %s %s\n", name1, name2, amtstr, datestr);
-                g_free (name1);
-                g_free (name2);
-                g_free (amtstr);
-                g_free (datestr);
+                gnc_set_busy_cursor (parent_w, TRUE);
+                gtk_widget_set_sensitive (parent_w, FALSE);
             }
-            trans_list_remain = g_list_prepend (trans_list_remain, trans);
         }
-        else
+        ~UiPumpGuard()
         {
-            trans_map[date_amount_key] = account;
-            gnc_gen_trans_list_add_trans (info->gnc_ofx_importer_gui, trans);
-            info->num_trans_processed ++;
+            if (parent_w)
+            {
+                gtk_widget_set_sensitive (parent_w, TRUE);
+                gnc_unset_busy_cursor (parent_w);
+            }
+        }
+    };
+
+    {
+        UiPumpGuard guard(parent);
+        const guint total = g_list_length (info->trans_list);
+        guint processed = 0;
+        gint64 last_pump_us = g_get_monotonic_time ();
+        gnc_window_show_progress (_("Matching imported transactions…"), 0.0);
+        while (gtk_events_pending ())
+            gtk_main_iteration ();
+
+        // Add transactions, but verify that there isn't one that was
+        // already added with identical amounts and date, and a different
+        // account. To do that, create a hash table whose key is a hash of
+        // amount and date, and whose value is the account in which they
+        // appear.
+        for(GList* node = info->trans_list; node; node=node->next)
+        {
+            auto trans = static_cast<Transaction*>(node->data);
+            Split* split = xaccTransGetSplit (trans, 0);
+            Account* account = xaccSplitGetAccount (split);
+            auto date_amount_key = make_date_amount_key (split);
+
+            auto it = trans_map.find (date_amount_key);
+            if (it != trans_map.end() && it->second != account)
+            {
+                if (qof_log_check (G_LOG_DOMAIN, QOF_LOG_DEBUG))
+                {
+                    // There is a transaction with identical amounts and
+                    // dates, but a different account. That's a potential
+                    // transfer so process this transaction in a later call.
+                    gchar *name1 = gnc_account_get_full_name (account);
+                    gchar *name2 = gnc_account_get_full_name (it->second);
+                    gchar *amtstr = gnc_numeric_to_string (xaccSplitGetAmount (split));
+                    gchar *datestr = qof_print_date (xaccTransGetDate (trans));
+                    DEBUG ("Potential transfer %s %s %s %s\n", name1, name2, amtstr, datestr);
+                    g_free (name1);
+                    g_free (name2);
+                    g_free (amtstr);
+                    g_free (datestr);
+                }
+                trans_list_remain = g_list_prepend (trans_list_remain, trans);
+            }
+            else
+            {
+                trans_map[date_amount_key] = account;
+                gnc_gen_trans_list_add_trans (info->gnc_ofx_importer_gui, trans);
+                info->num_trans_processed ++;
+            }
+
+            ++processed;
+            const gint64 now_us = g_get_monotonic_time ();
+            if (now_us - last_pump_us >= 100000)
+            {
+                const double pct = total ? (100.0 * processed / total) : 100.0;
+                gnc_window_show_progress (_("Matching imported transactions…"), pct);
+                while (gtk_events_pending ())
+                    gtk_main_iteration ();
+                last_pump_us = g_get_monotonic_time ();
+            }
         }
     }
+
     g_list_free (info->trans_list);
     info->trans_list = g_list_reverse (trans_list_remain);
     DEBUG("%d transactions remaining to process in file %s\n", g_list_length (info->trans_list),
@@ -1439,7 +1480,12 @@ gnc_file_ofx_import_process_file (ofx_info* info)
 
     // Create the match dialog, and run the ofx file through the importer.
     info->gnc_ofx_importer_gui = gnc_gen_trans_list_new (GTK_WIDGET(parent), NULL, FALSE, 42, FALSE);
+    gnc_window_show_progress (_("Parsing OFX/QFX file…"), 0.0);
+    while (gtk_events_pending ())
+        gtk_main_iteration ();
     libofx_proc_file (libofx_context, selected_filename, AUTODETECT);
+    gnc_window_show_progress (nullptr, -1);
+
 
     // Free the libofx context before recursing to process the next file
     libofx_free_context(libofx_context);

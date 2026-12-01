@@ -28,7 +28,10 @@
 #include <gtk/gtk.h>
 #include <glib/gi18n.h>
 #include <time.h>
+#include <memory>
+#include <string>
 #include <gnc-quotes.hpp>
+
 
 #include "dialog-utils.h"
 #include "dialog-commodity.h"
@@ -86,8 +89,12 @@ struct PricesDialog
     GtkWidget * edit_button;
     GtkWidget * remove_button;
     GtkWidget * add_button;
+    GtkWidget * get_quotes_button;
+    GCancellable *quotes_cancel;
+    bool quotes_in_flight;
 
-    GtkWidget   *remove_dialog;
+    GtkWidget *remove_dialog;
+
     GtkTreeView *remove_view;
     GtkWidget   *namespace_cbwe;
     gchar       *target_namespace_name;
@@ -103,11 +110,19 @@ gnc_prices_dialog_destroy_cb (GtkWidget *object, gpointer data)
     ENTER(" ");
     gnc_unregister_gui_component_by_data (DIALOG_PRICE_DB_CM_CLASS, pdb_dialog);
 
+    if (pdb_dialog->quotes_cancel)
+    {
+        g_cancellable_cancel (pdb_dialog->quotes_cancel);
+        g_object_unref (pdb_dialog->quotes_cancel);
+        pdb_dialog->quotes_cancel = nullptr;
+    }
+
     if (pdb_dialog->window)
     {
         gtk_widget_destroy (pdb_dialog->window);
         pdb_dialog->window = NULL;
     }
+
 
     g_free (pdb_dialog);
     LEAVE(" ");
@@ -674,34 +689,184 @@ gnc_prices_dialog_add_clicked (GtkWidget *widget, gpointer data)
 }
 
 
+struct GetQuotesTaskPayload
+{
+    PricesDialog *pdb_dialog = nullptr;
+    QofBook *book = nullptr;
+    std::unique_ptr<GncQuotes> quotes;
+    CommVec commodities;
+    std::string request_json;
+    std::string response_json;
+    std::string error_msg;
+    std::string orig_btn_label;
+    GWeakRef window_ref{};
+
+    GetQuotesTaskPayload (PricesDialog *dlg, QofBook *b,
+                          std::unique_ptr<GncQuotes> q,
+                          CommVec comms, std::string req,
+                          std::string btn_lbl)
+        : pdb_dialog(dlg), book(b), quotes(std::move(q)),
+          commodities(std::move(comms)), request_json(std::move(req)),
+          orig_btn_label(std::move(btn_lbl))
+    {
+        g_weak_ref_init (&window_ref, dlg ? dlg->window : nullptr);
+    }
+
+    ~GetQuotesTaskPayload ()
+    {
+        g_weak_ref_clear (&window_ref);
+    }
+};
+
+static void
+get_quotes_task_worker (GTask *task, gpointer /*source*/, gpointer task_data,
+                        GCancellable *cancellable)
+{
+    auto *p = static_cast<GetQuotesTaskPayload *> (task_data);
+    if (g_cancellable_is_cancelled (cancellable))
+    {
+        g_task_return_boolean (task, FALSE);
+        return;
+    }
+    try
+    {
+        p->response_json = p->quotes->fetch_raw (p->request_json);
+        g_task_return_boolean (task, TRUE);
+    }
+    catch (const GncQuoteException& err)
+    {
+        p->error_msg = err.what ();
+        g_task_return_boolean (task, FALSE);
+    }
+    catch (const std::exception& err)
+    {
+        p->error_msg = err.what ();
+        g_task_return_boolean (task, FALSE);
+    }
+}
+
+static void
+on_get_quotes_task_done (GObject * /*source*/, GAsyncResult *res, gpointer /*user_data*/)
+{
+    GTask *task = G_TASK (res);
+    auto *p = static_cast<GetQuotesTaskPayload *> (g_task_get_task_data (task));
+    if (!p)
+        return;
+
+    GCancellable *cancel = g_task_get_cancellable (task);
+    if (cancel && g_cancellable_is_cancelled (cancel))
+        return;
+
+    auto *win = static_cast<GtkWidget *> (g_weak_ref_get (&p->window_ref));
+    if (!win)
+        return;
+    struct ObjUnref { GtkWidget *w; ~ObjUnref() { if (w) g_object_unref (w); } } guard{win};
+
+    PricesDialog *pdb_dialog = p->pdb_dialog;
+    pdb_dialog->quotes_in_flight = false;
+    gnc_unset_busy_cursor (pdb_dialog->window);
+    if (pdb_dialog->get_quotes_button)
+    {
+        if (!p->orig_btn_label.empty ())
+            gtk_button_set_label (GTK_BUTTON (pdb_dialog->get_quotes_button),
+                                  p->orig_btn_label.c_str ());
+        gtk_widget_set_sensitive (pdb_dialog->get_quotes_button, TRUE);
+    }
+
+    const gboolean ok = g_task_propagate_boolean (task, nullptr);
+    if (!ok)
+    {
+        if (!p->error_msg.empty ())
+        {
+            PERR("Price retrieval failed: %s", p->error_msg.c_str ());
+            gnc_error_dialog (GTK_WINDOW (pdb_dialog->window),
+                              _("Price retrieval failed: %s"),
+                              p->error_msg.c_str ());
+        }
+        return;
+    }
+
+    QofSession *cur_sess = gnc_get_current_session ();
+    if (!cur_sess || qof_session_get_book (cur_sess) != p->book)
+        return;
+
+    try
+    {
+        p->quotes->apply_fetch (p->response_json, p->commodities);
+        if (p->quotes->had_failures ())
+            gnc_warning_dialog (GTK_WINDOW (pdb_dialog->window), "%s",
+                                p->quotes->report_failures ().c_str ());
+    }
+    catch (const GncQuoteException& err)
+    {
+        PERR("Price retrieval failed: %s", err.what ());
+        gnc_error_dialog (GTK_WINDOW (pdb_dialog->window),
+                          _("Price retrieval failed: %s"), err.what ());
+    }
+
+    /* Without this, the summary bar on the accounts tab
+     * won't reflect the new prices (bug #522095). */
+    gnc_gui_refresh_all ();
+}
+
 void
 gnc_prices_dialog_get_quotes_clicked (GtkWidget *widget, gpointer data)
 {
     auto pdb_dialog = static_cast<PricesDialog *> (data);
 
     ENTER(" ");
+    if (pdb_dialog->quotes_in_flight)
+    {
+        LEAVE("quotes already in flight");
+        return;
+    }
+
     try {
-        GncQuotes quotes;
-        gnc_set_busy_cursor (NULL, TRUE);
-        quotes.fetch (pdb_dialog->book);
-        gnc_unset_busy_cursor (NULL);
-        if (quotes.had_failures())
-            gnc_warning_dialog(GTK_WINDOW(pdb_dialog->window), "%s",
-                               quotes.report_failures().c_str());
+        auto quotes = std::make_unique<GncQuotes> ();
+        auto [commodities, req_json] = quotes->prepare_fetch (pdb_dialog->book);
+
+        if (pdb_dialog->quotes_cancel)
+        {
+            g_cancellable_cancel (pdb_dialog->quotes_cancel);
+            g_object_unref (pdb_dialog->quotes_cancel);
+        }
+        pdb_dialog->quotes_cancel = g_cancellable_new ();
+        pdb_dialog->quotes_in_flight = true;
+
+        std::string orig_label;
+        if (pdb_dialog->get_quotes_button)
+        {
+            const char *lbl = gtk_button_get_label (GTK_BUTTON (pdb_dialog->get_quotes_button));
+            if (lbl)
+                orig_label = lbl;
+            gtk_button_set_label (GTK_BUTTON (pdb_dialog->get_quotes_button),
+                                  _("Fetching Quotes…"));
+            gtk_widget_set_sensitive (pdb_dialog->get_quotes_button, FALSE);
+        }
+        gnc_set_busy_cursor (pdb_dialog->window, TRUE);
+
+        auto *payload = new GetQuotesTaskPayload (
+            pdb_dialog, pdb_dialog->book, std::move (quotes),
+            std::move (commodities), std::move (req_json), std::move (orig_label));
+
+        GTask *task = g_task_new (nullptr, pdb_dialog->quotes_cancel,
+                                  on_get_quotes_task_done, nullptr);
+        g_task_set_task_data (task, payload, [](gpointer p) {
+            delete static_cast<GetQuotesTaskPayload *> (p);
+        });
+        g_task_run_in_thread (task, get_quotes_task_worker);
+        g_object_unref (task);
     }
     catch (const GncQuoteException& err)
     {
-        gnc_unset_busy_cursor(nullptr);
+        gnc_unset_busy_cursor (pdb_dialog->window);
         PERR("Price retrieval failed: %s", err.what());
         gnc_error_dialog(GTK_WINDOW(pdb_dialog->window), _("Price retrieval failed: %s"), err.what());
     }
 
-    /* Without this, the summary bar on the accounts tab
-     * won't reflect the new prices (bug #522095). */
-    gnc_gui_refresh_all ();
-
     LEAVE(" ");
 }
+
 
 
 static void
@@ -864,11 +1029,13 @@ gnc_prices_dialog_create (GtkWidget * parent, PricesDialog *pdb_dialog)
         button = GTK_WIDGET(gtk_builder_get_object (builder, "add_button"));
         pdb_dialog->add_button = button;
 
+        button = GTK_WIDGET(gtk_builder_get_object (builder, "get_quotes_button"));
+        pdb_dialog->get_quotes_button = button;
         if (!gnc_quote_source_fq_installed())
         {
-            button = GTK_WIDGET(gtk_builder_get_object (builder, "get_quotes_button"));
             gtk_widget_set_sensitive(button, FALSE);
         }
+
         /* default to 'close' button */
         button = GTK_WIDGET(gtk_builder_get_object (builder, "close_button"));
         gtk_widget_grab_default (button);

@@ -25,7 +25,9 @@
 #include <memory>
 #include <string>
 #include <vector>
-#include <gnc-commodity.hpp>  // For CommVec alias
+#include <utility>
+#include <gnc-commodity.hpp> // For CommVec alias
+
 #include <glib.h>
 #include <stdexcept>
 
@@ -89,7 +91,17 @@ public:
      * @note Commodity must have a quote source set or the call will silently fail.
      */
     void fetch (gnc_commodity *comm);
+    /**
+     * Split-phase fetch helpers for non-blocking GUI quote updates:
+     * 1. prepare_fetch() runs on the GTK main thread (reads QOF book).
+     * 2. fetch_raw() runs on a background worker thread (no QOF/GTK access).
+     * 3. apply_fetch() runs back on the GTK main thread (writes to PriceDB).
+     */
+    std::pair<CommVec, std::string> prepare_fetch (QofBook *book);
+    std::string fetch_raw (const std::string& json_str) const;
+    void apply_fetch (const std::string& quote_str, const CommVec& commodities);
     /** Report quote results from Finance::Quote to std::cout.
+
      *
      * @param source A valid quote source
      * @param commodities A std::vector of symbols to request quotes for.

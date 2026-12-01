@@ -125,7 +125,11 @@ public:
     void fetch (QofBook *book);
     void fetch (CommVec& commodities);
     void fetch (gnc_commodity *comm);
+    std::pair<CommVec, std::string> prepare_fetch (QofBook *book);
+    std::string fetch_raw (const std::string& json_str) const;
+    void apply_fetch (const std::string& quote_str, const CommVec& commodities);
     void report (const char* source, const StrVec& commodities, bool verbose);
+
 
     const std::string& version() noexcept { return m_quotesource->get_version(); }
     const QuoteSources& sources() noexcept { return m_sources; }
@@ -344,6 +348,37 @@ GncQuotesImpl::fetch (CommVec& commodities)
     auto ptree{parse_quotes (quote_str)};
     create_quotes(ptree, commodities);
 }
+
+std::pair<CommVec, std::string>
+GncQuotesImpl::prepare_fetch (QofBook *book)
+{
+    if (!book)
+        throw (GncQuoteException(bl::translate("GncQuotes::Fetch called with no book.")));
+    m_failures.clear();
+    auto commodities = gnc_quotes_get_quotable_commodities (
+        gnc_commodity_table_get_table (book));
+    if (commodities.empty())
+        throw (GncQuoteException(bl::translate("GncQuotes::Fetch called with no commodities.")));
+    auto json_str = comm_vec_to_json_string (commodities);
+    PINFO("Query JSON: %s\n", json_str.c_str());
+    return {std::move(commodities), std::move(json_str)};
+}
+
+static inline std::string get_quotes(const std::string& json_str, const std::unique_ptr<GncQuoteSource>& qs);
+
+std::string
+GncQuotesImpl::fetch_raw (const std::string& json_str) const
+{
+    return get_quotes(json_str, m_quotesource);
+}
+
+void
+GncQuotesImpl::apply_fetch (const std::string& quote_str, const CommVec& commodities)
+{
+    auto ptree{parse_quotes (quote_str)};
+    create_quotes(ptree, commodities);
+}
+
 
 void
 GncQuotesImpl::report (const char* source, const StrVec& commodities,
@@ -1084,6 +1119,25 @@ void GncQuotes::fetch (gnc_commodity *comm)
 {
     m_impl->fetch (comm);
 }
+
+std::pair<CommVec, std::string>
+GncQuotes::prepare_fetch (QofBook *book)
+{
+    return m_impl->prepare_fetch (book);
+}
+
+std::string
+GncQuotes::fetch_raw (const std::string& json_str) const
+{
+    return m_impl->fetch_raw (json_str);
+}
+
+void
+GncQuotes::apply_fetch (const std::string& quote_str, const CommVec& commodities)
+{
+    m_impl->apply_fetch (quote_str, commodities);
+}
+
 
 void GncQuotes::report (const char* source, const StrVec& commodities,
                         bool verbose)
