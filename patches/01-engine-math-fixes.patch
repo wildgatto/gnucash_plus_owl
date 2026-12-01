@@ -1,0 +1,297 @@
+diff --git a/gnucash/gnome/gnc-retirement-engine.cpp b/gnucash/gnome/gnc-retirement-engine.cpp
+--- a/gnucash/gnome/gnc-retirement-engine.cpp
++++ b/gnucash/gnome/gnc-retirement-engine.cpp
+@@ -58,41 +58,43 @@
+ // 2025/2026 Federal ordinary income brackets (base-year dollars, inflation-indexed)
+-constexpr std::array<TaxBracket, 7> kSingleOrdinary {{
+-    { 11925.0, 0.10 },
+-    { 48475.0, 0.12 },
+-    { 103350.0, 0.22 },
+-    { 197300.0, 0.24 },
+-    { 250525.0, 0.32 },
+-    { 626350.0, 0.35 },
+-    { std::numeric_limits<double>::infinity(), 0.37 }
+-}};
++// 2026 Federal ordinary income brackets (Rev. Proc. 2025-32, inflation-indexed)
++constexpr std::array<TaxBracket, 7> kSingleOrdinary {{
++    { 12400.0, 0.10 },
++    { 50400.0, 0.12 },
++    { 105700.0, 0.22 },
++    { 201775.0, 0.24 },
++    { 256225.0, 0.32 },
++    { 640600.0, 0.35 },
++    { std::numeric_limits<double>::infinity(), 0.37 }
++}};
+ 
+ constexpr std::array<TaxBracket, 7> kMfjOrdinary {{
+-    { 23850.0, 0.10 },
+-    { 96950.0, 0.12 },
+-    { 206700.0, 0.22 },
+-    { 394600.0, 0.24 },
+-    { 501050.0, 0.32 },
+-    { 751600.0, 0.35 },
++    { 24800.0, 0.10 },
++    { 100800.0, 0.12 },
++    { 211400.0, 0.22 },
++    { 403550.0, 0.24 },
++    { 512450.0, 0.32 },
++    { 768700.0, 0.35 },
+     { std::numeric_limits<double>::infinity(), 0.37 }
+ }};
+ 
+-// 2025/2026 LTCG brackets
++// 2026 LTCG brackets
+ constexpr std::array<TaxBracket, 3> kSingleLtcg {{
+-    { 48350.0, 0.00 },
+-    { 533400.0, 0.15 },
++    { 49450.0, 0.00 },
++    { 545500.0, 0.15 },
+     { std::numeric_limits<double>::infinity(), 0.20 }
+ }};
+ 
+ constexpr std::array<TaxBracket, 3> kMfjLtcg {{
+-    { 96700.0, 0.00 },
+-    { 600050.0, 0.15 },
++    { 98900.0, 0.00 },
++    { 613700.0, 0.15 },
+     { std::numeric_limits<double>::infinity(), 0.20 }
+ }};
+ 
+-double standard_deduction(FilingStatus status, int age, double inf_factor)
++double standard_deduction(FilingStatus status, int seniors_65_plus, double inf_factor)
+ {
+-    double base = (status == FilingStatus::MarriedFilingJointly) ? 30000.0 : 15000.0;
+-    if (age >= 65)
+-        base += (status == FilingStatus::MarriedFilingJointly) ? 3200.0 : 2000.0;
++    const bool mfj = (status == FilingStatus::MarriedFilingJointly);
++    double base = mfj ? 32200.0 : 16100.0;
++    const int n_seniors = std::clamp(seniors_65_plus, 0, mfj ? 2 : 1);
++    base += n_seniors * (mfj ? 1650.0 : 2050.0);
+     return base * inf_factor;
+ }
+@@ -156,19 +158,20 @@
+-// Approximate annual Medicare Part B + D IRMAA surcharge per person (x2 for MFJ)
+-double compute_irmaa(double magi, FilingStatus status, int age, double inf_factor)
++// 2026 Medicare Part B + D annual IRMAA surcharge per Medicare-enrolled adult
++double compute_irmaa(double magi, FilingStatus status, int medicare_adults, double inf_factor)
+ {
+-    if (age < 65)
++    if (medicare_adults <= 0)
+         return 0.0;
+-    bool mfj = (status == FilingStatus::MarriedFilingJointly);
+-    double mult = mfj ? 2.0 : 1.0;
+-    double t1 = (mfj ? 212000.0 : 106000.0) * inf_factor;
+-    double t2 = (mfj ? 266000.0 : 133000.0) * inf_factor;
+-    double t3 = (mfj ? 334000.0 : 167000.0) * inf_factor;
+-    double t4 = (mfj ? 400000.0 : 200000.0) * inf_factor;
++    const bool mfj = (status == FilingStatus::MarriedFilingJointly);
++    const double t1 = (mfj ? 218000.0 : 109000.0) * inf_factor;
++    const double t2 = (mfj ? 274000.0 : 137000.0) * inf_factor;
++    const double t3 = (mfj ? 342000.0 : 171000.0) * inf_factor;
++    const double t4 = (mfj ? 410000.0 : 205000.0) * inf_factor;
++    const double t5 = (mfj ? 750000.0 : 500000.0) * inf_factor;
+ 
+     double per_person = 0.0;
+-    if (magi > t4) per_person = 5500.0;
+-    else if (magi > t3) per_person = 4000.0;
+-    else if (magi > t2) per_person = 2500.0;
+-    else if (magi > t1) per_person = 1050.0;
+-    return per_person * mult * inf_factor;
++    if (magi > t5)      per_person = 6936.0;
++    else if (magi > t4) per_person = 6355.0;
++    else if (magi > t3) per_person = 4620.0;
++    else if (magi > t2) per_person = 2885.0;
++    else if (magi > t1) per_person = 1148.0;
++    return per_person * static_cast<double>(medicare_adults) * inf_factor;
+ }
+@@ -218,15 +221,17 @@
+-int irmaa_tier_from_magi(double magi, FilingStatus status, int age, double inf_factor)
++int irmaa_tier_from_magi(double magi, FilingStatus status, int medicare_adults, double inf_factor)
+ {
+-    if (age < 65)
++    if (medicare_adults <= 0)
+         return 0;
+-    bool mfj = (status == FilingStatus::MarriedFilingJointly);
+-    double t1 = (mfj ? 212000.0 : 106000.0) * inf_factor;
+-    double t2 = (mfj ? 266000.0 : 133000.0) * inf_factor;
+-    double t3 = (mfj ? 334000.0 : 167000.0) * inf_factor;
+-    double t4 = (mfj ? 400000.0 : 200000.0) * inf_factor;
++    const bool mfj = (status == FilingStatus::MarriedFilingJointly);
++    const double t1 = (mfj ? 218000.0 : 109000.0) * inf_factor;
++    const double t2 = (mfj ? 274000.0 : 137000.0) * inf_factor;
++    const double t3 = (mfj ? 342000.0 : 171000.0) * inf_factor;
++    const double t4 = (mfj ? 410000.0 : 205000.0) * inf_factor;
++    const double t5 = (mfj ? 750000.0 : 500000.0) * inf_factor;
++    if (magi > t5) return 5;
+     if (magi > t4) return 4;
+     if (magi > t3) return 3;
+     if (magi > t2) return 2;
+     if (magi > t1) return 1;
+     return 0;
+ }
+@@ -248,38 +253,40 @@
+ TaxBreakdown compute_year_taxes(const PlanInput& input,
+                                 FilingStatus year_status,
+                                 double ordinary_non_ss, double ss_benefit,
+                                 double cap_gains, double retirement_dist,
+                                 bool retired, int age, int aca_adults,
++                                int medicare_adults,
+                                 double inf_factor,
+                                 double irmaa_magi_override = -1.0)
+ {
+     double ss_taxable = taxable_ss_portion(ss_benefit, ordinary_non_ss, cap_gains, year_status);
+     double agi = ordinary_non_ss + ss_taxable + cap_gains;
+-    double ded = standard_deduction(year_status, age, inf_factor);
++    double ded = standard_deduction(year_status, medicare_adults, inf_factor);
+     double taxable_ord = std::max(0.0, ordinary_non_ss + ss_taxable - ded);
+     double leftover_ded = std::max(0.0, ded - (ordinary_non_ss + ss_taxable));
+     double taxable_cg = std::max(0.0, cap_gains - leftover_ded);
+ 
+     double irmaa_magi = (irmaa_magi_override >= 0.0) ? irmaa_magi_override : agi;
+     TaxBreakdown tb;
+     tb.agi = agi;
+     tb.ordinary = compute_ordinary_tax(taxable_ord, year_status, inf_factor);
+     tb.ltcg = compute_ltcg_tax(taxable_ord, taxable_cg, year_status, inf_factor);
+     tb.niit = compute_niit(agi, cap_gains, year_status, inf_factor);
+     tb.state = compute_state_tax(input.state, ordinary_non_ss, ss_benefit, cap_gains,
+                                  retirement_dist, year_status, age, inf_factor);
+-    tb.irmaa = compute_irmaa(irmaa_magi, year_status, age, inf_factor);
++    tb.irmaa = compute_irmaa(irmaa_magi, year_status, medicare_adults, inf_factor);
+     tb.marginal_bracket_pct = marginal_ordinary_pct(taxable_ord, year_status, inf_factor);
+-    tb.irmaa_tier = irmaa_tier_from_magi(irmaa_magi, year_status, age, inf_factor);
++    tb.irmaa_tier = irmaa_tier_from_magi(irmaa_magi, year_status, medicare_adults, inf_factor);
+ 
+     // Check proximity (within $5,000 real) to IRMAA thresholds or 400% FPL ACA cliff
+     const double warn_buf = 5000.0 * inf_factor;
+-    if (age >= 65)
++    if (medicare_adults > 0)
+     {
+         bool mfj = (year_status == FilingStatus::MarriedFilingJointly);
+-        const double tiers[4] = {
+-            (mfj ? 212000.0 : 106000.0) * inf_factor,
+-            (mfj ? 266000.0 : 133000.0) * inf_factor,
+-            (mfj ? 334000.0 : 167000.0) * inf_factor,
+-            (mfj ? 400000.0 : 200000.0) * inf_factor
++        const double tiers[5] = {
++            (mfj ? 218000.0 : 109000.0) * inf_factor,
++            (mfj ? 274000.0 : 137000.0) * inf_factor,
++            (mfj ? 342000.0 : 171000.0) * inf_factor,
++            (mfj ? 410000.0 : 205000.0) * inf_factor,
++            (mfj ? 750000.0 : 500000.0) * inf_factor
+         };
+@@ -360,2 +367,7 @@
+         const int tax_age = std::max(p_alive ? age : 0, s_alive ? sp_age : 0);
+         const int aca_adults = (p_alive && age < 65 ? 1 : 0) + (s_alive && sp_age < 65 ? 1 : 0);
++        const int medicare_adults = input.has_spouse
++            ? ((p_alive && age >= 65 ? 1 : 0) + (s_alive && sp_age >= 65 ? 1 : 0))
++            : ((p_alive && age >= 65)
++                   ? (year_status == FilingStatus::MarriedFilingJointly ? 2 : 1)
++                   : 0);
+@@ -442,20 +454,18 @@
+         double w_roth = 0.0;
+         double w_hsa = 0.0;
+         double roth_conv = 0.0;
++        double realized_cg = 0.0;
+ 
+-        auto gain_ratio = [&]() -> double {
+-            if (bal_tax <= 1e-6) return 0.0;
+-            return std::clamp((bal_tax - bal_basis) / bal_tax, 0.0, 1.0);
+-        };
+-
+         auto draw_taxable = [&](double gross_needed) -> double {
+             double take = std::min(bal_tax, std::max(0.0, gross_needed));
+             if (take > 0.0 && bal_tax > 1e-9)
+             {
+                 double frac = take / bal_tax;
+-                bal_basis *= (1.0 - frac);
++                double basis_used = bal_basis * frac;
++                realized_cg += std::max(0.0, take - basis_used);
++                bal_basis -= basis_used;
+                 bal_tax -= take;
+                 w_tax += take;
+             }
+             return take;
+         };
+@@ -545,7 +555,7 @@
+             // Fixed-point / iterative gross-up (converges in 4-6 iterations)
+             for (int iter = 0; iter < 6; ++iter)
+             {
+                 double ord_inc = pension + tips + bridge + w_def + roth_conv;
+-                double cg = w_tax * gain_ratio();
+-                TaxBreakdown tb = compute_year_taxes(input, year_status, ord_inc, ss, cg, ord_inc, true, tax_age, aca_adults, inf, irmaa_lookback);
++                double ret_dist = pension + w_def + roth_conv;
++                TaxBreakdown tb = compute_year_taxes(input, year_status, ord_inc, ss, realized_cg, ret_dist, true, tax_age, aca_adults, medicare_adults, inf, irmaa_lookback);
+                 double event_outflow = std::max(0.0, -yp.lump_sum_net);
+@@ -586,20 +596,21 @@
+             // Roth conversion to fill target bracket (if strategy requests it and funds exist)
+             double conv_rate = roth_conversion_target_rate(strategy);
+             if (conv_rate > 0.0 && bal_def > 0.0)
+             {
+-                double ded = standard_deduction(year_status, tax_age, inf);
++                const double base_ord = pension + tips + bridge + w_def;
++                const double base_ret_dist = pension + w_def;
++                double ded = standard_deduction(year_status, medicare_adults, inf);
+                 double ceiling = bracket_ceiling_taxable(year_status, conv_rate, inf);
+-                double ss_tax = taxable_ss_portion(ss, pension + w_def, w_tax * gain_ratio(),
+-                                                   year_status);
+-                double current_taxable_ord = std::max(0.0, pension + w_def + ss_tax - ded);
++                double ss_tax = taxable_ss_portion(ss, base_ord, realized_cg, year_status);
++                double current_taxable_ord = std::max(0.0, base_ord + ss_tax - ded);
+                 double headroom = std::max(0.0, ceiling - current_taxable_ord);
+                 double conv = std::min(bal_def, headroom);
+ 
+                 // Pay conversion tax from taxable if available, otherwise cap conversion
+                 if (conv > 0.0)
+                 {
+                     TaxBreakdown tb_before = compute_year_taxes(
+-                        input, year_status, pension + w_def, ss, w_tax * gain_ratio(), pension + w_def, true, tax_age, aca_adults, inf);
++                        input, year_status, base_ord, ss, realized_cg, base_ret_dist, true, tax_age, aca_adults, medicare_adults, inf, irmaa_lookback);
+                     TaxBreakdown tb_after = compute_year_taxes(
+-                        input, year_status, pension + w_def + conv, ss, w_tax * gain_ratio(), pension + w_def + conv, true, tax_age, aca_adults, inf);
++                        input, year_status, base_ord + conv, ss, realized_cg, base_ret_dist + conv, true, tax_age, aca_adults, medicare_adults, inf, irmaa_lookback);
+                     double extra_tax = std::max(0.0, tb_after.total() - tb_before.total());
+@@ -626,36 +637,37 @@
+         // Compute final taxes for the year
+-        double cap_gains = w_tax * gain_ratio();
+         double ord_inc = pension + tips + bridge + w_def + roth_conv;
+-        TaxBreakdown tb = compute_year_taxes(input, year_status, ord_inc, ss, cap_gains, ord_inc, retired, tax_age, aca_adults, inf, irmaa_lookback);
++        double ret_dist = pension + w_def + roth_conv;
++        TaxBreakdown tb = compute_year_taxes(input, year_status, ord_inc, ss, realized_cg, ret_dist, retired, tax_age, aca_adults, medicare_adults, inf, irmaa_lookback);
+         agi_history.push_back(tb.agi);
+ 
+         // Exclude one-time lump-sum expense outflows from regular spending / RMD surplus
+         double event_outflow = std::max(0.0, -yp.lump_sum_net);
+         double gross_inflow = ss + pension + tips + bridge + w_tax + w_def + w_hsa + w_roth - event_outflow;
+         double net_spend = retired ? std::max(0.0, gross_inflow - tb.total()) : 0.0;
+         if (retired && input.reinvest_rmd_surplus && net_spend > target_net_spend)
+         {
+             double surplus = net_spend - target_net_spend;
+             bal_tax += surplus;
+             bal_basis += surplus;
+             yp.rmd_reinvested = surplus;
+             net_spend = target_net_spend;
+         }
+         double net_spend_real = net_spend / inf;
+ 
+-        if (retired && net_spend_real + 1.0 < annual_spending_real * spend_mult)
++        if (retired && net_spend + 1.0 < target_net_spend)
+         {
+             yp.shortfall = true;
+             any_shortfall = true;
+         }
+         if (retired && spend_mult > 0.0)
+-            min_spending_real = std::min(min_spending_real, net_spend_real / spend_mult);
++        {
++            double core_spend_real = std::max(0.0, (net_spend - debt_nom - ltc_nom) / inf);
++            min_spending_real = std::min(min_spending_real, core_spend_real / spend_mult);
++        }
+ 
+         // 5. Apply market return to remaining end-of-year balances (per-bucket rates)
++        // Note: bal_basis is intentionally NOT compounded with market appreciation.
+         bal_tax *= (1.0 + effective_ret(input.return_taxable, ret));
+         bal_def *= (1.0 + effective_ret(input.return_tax_deferred, ret));
+         bal_roth *= (1.0 + effective_ret(input.return_tax_free, ret));
+         bal_hsa *= (1.0 + effective_ret(input.return_hsa, ret));
+-        // Grow basis at the same rate as the taxable bucket (maintains gain ratio)
+-        if (bal_tax > 1e-9)
+-            bal_basis *= (1.0 + effective_ret(input.return_taxable, ret));

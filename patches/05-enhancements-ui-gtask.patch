@@ -1,0 +1,327 @@
+diff --git a/gnucash/gnome/gnc-plugin-page-retirement.cpp b/gnucash/gnome/gnc-plugin-page-retirement.cpp
+--- a/gnucash/gnome/gnc-plugin-page-retirement.cpp
++++ b/gnucash/gnome/gnc-plugin-page-retirement.cpp
+@@ -48,7 +48,8 @@
+ struct MappedAccount
+ {
+     std::string full_name;
+     double balance = 0.0;
+     TaxBucket bucket = TaxBucket::Taxable;
+     bool included = true;
++    bool spouse_owned = false;
+ };
+@@ -88,10 +89,11 @@
+ enum
+ {
+     ACCT_COL_INCLUDE = 0,
+     ACCT_COL_NAME,
+     ACCT_COL_BAL,
+     ACCT_COL_BUCKET_STR,
+     ACCT_COL_BUCKET_ID,
+     ACCT_COL_ORIG_IDX,
++    ACCT_COL_OWNER_STR,
+     NUM_ACCT_COLS
+ };
+@@ -198,3 +200,7 @@
+     GtkCheckButton* chk_enable_aca = nullptr;
+     GtkSpinButton* spin_aca_bench = nullptr;
+     GtkCheckButton* chk_aca_cliff = nullptr;
++    GtkSpinButton* spin_aca_hh_size = nullptr;
++    GtkCheckButton* chk_early_penalty = nullptr;
++    GtkCheckButton* chk_rule_of_55 = nullptr;
++    GtkCheckButton* chk_sp_rule_of_55 = nullptr;
+@@ -274,3 +280,5 @@
+     GtkWidget* btn_ai_apply = nullptr;
+     GtkWidget* btn_ai_stop = nullptr;
++    GtkWidget* btn_run = nullptr;
++    GCancellable* plan_cancel = nullptr;
+     SoupSession* soup_session = nullptr;
+@@ -350,3 +358,6 @@
+         case TaxBucket::TaxDeferred:
+-            b.tax_deferred += a.balance;
++            if (a.spouse_owned)
++                b.spouse_tax_deferred += a.balance;
++            else
++                b.tax_deferred += a.balance;
+             break;
+@@ -372,4 +384,4 @@
+     std::string txt = "<b>Balances:</b> "
+         + std::string("Taxable ") + fmt_currency(b.taxable)
+-        + " • 401k/IRA " + fmt_currency(b.tax_deferred)
++        + " • 401k/IRA " + fmt_currency(b.tax_deferred + b.spouse_tax_deferred)
+         + " • Roth " + fmt_currency(b.tax_free)
+@@ -432,8 +444,9 @@
+         gtk_list_store_set(priv->acct_store, &iter,
+                            ACCT_COL_INCLUDE, ma.included ? TRUE : FALSE,
+                            ACCT_COL_NAME, ma.full_name.c_str(),
+                            ACCT_COL_BAL, bal_str.c_str(),
+                            ACCT_COL_BUCKET_STR, bucket_label(ma.bucket),
+                            ACCT_COL_BUCKET_ID, static_cast<int>(ma.bucket),
+                            ACCT_COL_ORIG_IDX, static_cast<int>(i),
++                           ACCT_COL_OWNER_STR, ma.spouse_owned ? "Spouse" : "Primary",
+                            -1);
+@@ -640,3 +653,11 @@
+     in.enable_aca = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(priv->chk_enable_aca));
+     in.aca_benchmark_premium = gtk_spin_button_get_value(priv->spin_aca_bench);
+     in.aca_enforce_400_cliff = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(priv->chk_aca_cliff));
++    if (priv->spin_aca_hh_size)
++        in.aca_household_size = gtk_spin_button_get_value_as_int(priv->spin_aca_hh_size);
++    if (priv->chk_early_penalty)
++        in.model_early_withdrawal_penalty = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(priv->chk_early_penalty));
++    if (priv->chk_rule_of_55)
++        in.rule_of_55_eligible = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(priv->chk_rule_of_55));
++    if (priv->chk_sp_rule_of_55)
++        in.spouse_rule_of_55_eligible = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(priv->chk_sp_rule_of_55));
+@@ -715,3 +736,11 @@
+     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(priv->chk_enable_aca), in.enable_aca);
+     gtk_spin_button_set_value(priv->spin_aca_bench, in.aca_benchmark_premium);
+     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(priv->chk_aca_cliff), in.aca_enforce_400_cliff);
++    if (priv->spin_aca_hh_size)
++        gtk_spin_button_set_value(priv->spin_aca_hh_size, in.aca_household_size);
++    if (priv->chk_early_penalty)
++        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(priv->chk_early_penalty), in.model_early_withdrawal_penalty);
++    if (priv->chk_rule_of_55)
++        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(priv->chk_rule_of_55), in.rule_of_55_eligible);
++    if (priv->chk_sp_rule_of_55)
++        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(priv->chk_sp_rule_of_55), in.spouse_rule_of_55_eligible);
+@@ -965,3 +994,7 @@
+     g_key_file_set_boolean(state, STATE_GROUP_PLAN, "enable_aca", in.enable_aca);
+     g_key_file_set_double(state, STATE_GROUP_PLAN, "aca_benchmark_premium", in.aca_benchmark_premium);
+     g_key_file_set_boolean(state, STATE_GROUP_PLAN, "aca_enforce_400_cliff", in.aca_enforce_400_cliff);
++    g_key_file_set_integer(state, STATE_GROUP_PLAN, "aca_household_size", in.aca_household_size);
++    g_key_file_set_boolean(state, STATE_GROUP_PLAN, "model_early_withdrawal_penalty", in.model_early_withdrawal_penalty);
++    g_key_file_set_boolean(state, STATE_GROUP_PLAN, "rule_of_55_eligible", in.rule_of_55_eligible);
++    g_key_file_set_boolean(state, STATE_GROUP_PLAN, "spouse_rule_of_55_eligible", in.spouse_rule_of_55_eligible);
+@@ -1090,3 +1123,7 @@
+     in.enable_aca = get_bool("enable_aca", in.enable_aca);
+     in.aca_benchmark_premium = std::max(0.0, get_dbl("aca_benchmark_premium", in.aca_benchmark_premium));
+     in.aca_enforce_400_cliff = get_bool("aca_enforce_400_cliff", in.aca_enforce_400_cliff);
++    in.aca_household_size = std::clamp(get_int("aca_household_size", in.aca_household_size), 0, 12);
++    in.model_early_withdrawal_penalty = get_bool("model_early_withdrawal_penalty", in.model_early_withdrawal_penalty);
++    in.rule_of_55_eligible = get_bool("rule_of_55_eligible", in.rule_of_55_eligible);
++    in.spouse_rule_of_55_eligible = get_bool("spouse_rule_of_55_eligible", in.spouse_rule_of_55_eligible);
+@@ -1245,0 +1282,59 @@
++struct PlannerTaskPayload
++{
++    PlanInput input;
++    PlanResult result;
++    std::vector<StressScenarioResult> stress;
++    SensitivityMatrix sensitivity;
++    HistoricalSummary historical;
++    std::vector<SsBreakEvenRow> ss_breakeven;
++    GWeakRef page_ref{};
++
++    explicit PlannerTaskPayload(GncPluginPageRetirement* page, PlanInput in)
++        : input(std::move(in))
++    {
++        g_weak_ref_init(&page_ref, page);
++    }
++    ~PlannerTaskPayload()
++    {
++        g_weak_ref_clear(&page_ref);
++    }
++};
++
++static void
++planner_task_worker(GTask* task, gpointer /*source*/, gpointer task_data, GCancellable* cancellable)
++{
++    auto* p = static_cast<PlannerTaskPayload*>(task_data);
++    if (g_cancellable_is_cancelled(cancellable))
++    {
++        g_task_return_boolean(task, FALSE);
++        return;
++    }
++    p->result = optimize_plan(p->input);
++    if (g_cancellable_is_cancelled(cancellable))
++    {
++        g_task_return_boolean(task, FALSE);
++        return;
++    }
++    p->stress = run_sequence_stress_tests(
++        p->input, p->result.chosen_strategy, p->result.chosen_ss_age,
++        p->result.sustainable_spending_real, p->result.chosen_spouse_ss_age);
++    p->sensitivity = run_sensitivity_matrix(
++        p->input, p->result.chosen_strategy, p->result.chosen_ss_age,
++        p->result.sustainable_spending_real, p->result.chosen_spouse_ss_age);
++    p->historical = run_historical_backtests(
++        p->input, p->result.chosen_strategy, p->result.chosen_ss_age,
++        p->result.sustainable_spending_real, p->result.chosen_spouse_ss_age);
++    p->ss_breakeven = compute_ss_breakeven(p->input);
++    g_task_return_boolean(task, TRUE);
++}
++
++static void
++apply_planner_results_to_ui(GncPluginPageRetirementPrivate* priv, PlannerTaskPayload& payload)
++{
++    const PlanInput& in = payload.input;
++    priv->last_input = in;
++    priv->last_result = std::move(payload.result);
++    const PlanResult& res = priv->last_result;
++
++    if (priv->btn_run)
++        gtk_widget_set_sensitive(priv->btn_run, TRUE);
+@@ -1246,8 +1344,0 @@
+-static void
+-run_planner(GncPluginPageRetirementPrivate* priv)
+-{
+-    PlanInput in = read_plan_input_from_ui(priv);
+-
+-    priv->last_input = in;
+-    priv->last_result = optimize_plan(in);
+-    const PlanResult& res = priv->last_result;
+@@ -1295,6 +1385,4 @@
+     // Populate Stress Scenarios & 5x5 Sensitivity Matrix
+     if (priv->stress_store && priv->sens_store)
+     {
+-        const auto stress = run_sequence_stress_tests(
+-            in, res.chosen_strategy, res.chosen_ss_age,
+-            res.sustainable_spending_real, res.chosen_spouse_ss_age);
++        const auto& stress = payload.stress;
+@@ -1317,3 +1405,1 @@
+-        const auto mat = run_sensitivity_matrix(
+-            in, res.chosen_strategy, res.chosen_ss_age,
+-            res.sustainable_spending_real, res.chosen_spouse_ss_age);
++        const auto& mat = payload.sensitivity;
+@@ -1364,5 +1450,3 @@
+     if (priv->hist_store)
+     {
+-        auto hist = run_historical_backtests(
+-            in, res.chosen_strategy, res.chosen_ss_age,
+-            res.sustainable_spending_real, res.chosen_spouse_ss_age);
++        const auto& hist = payload.historical;
+@@ -1395,3 +1479,3 @@
+     if (priv->ss_be_store)
+     {
+-        auto be_rows = compute_ss_breakeven(in);
++        const auto& be_rows = payload.ss_breakeven;
+@@ -1425,5 +1509,48 @@
+     if (priv->chart_area)
+         gtk_widget_queue_draw(GTK_WIDGET(priv->chart_area));
+ 
+     save_state_to_book(priv);
+ }
++
++static void
++on_planner_task_done(GObject* /*source*/, GAsyncResult* res, gpointer /*user_data*/)
++{
++    GTask* task = G_TASK(res);
++    auto* payload = static_cast<PlannerTaskPayload*>(g_task_get_task_data(task));
++    if (!payload)
++        return;
++    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&payload->page_ref));
++    if (!page_obj)
++        return;
++    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
++    auto* priv = GNC_PLUGIN_PAGE_RETIREMENT_GET_PRIVATE(GNC_PLUGIN_PAGE_RETIREMENT(page_obj));
++    if (!priv || !priv->root_widget)
++        return;
++    if (g_task_propagate_boolean(task, nullptr))
++        apply_planner_results_to_ui(priv, *payload);
++    else if (priv->btn_run)
++        gtk_widget_set_sensitive(priv->btn_run, TRUE);
++}
++
++static void
++run_planner(GncPluginPageRetirementPrivate* priv)
++{
++    if (!priv || !priv->owner_page)
++        return;
++    if (priv->plan_cancel)
++    {
++        g_cancellable_cancel(priv->plan_cancel);
++        g_object_unref(priv->plan_cancel);
++    }
++    priv->plan_cancel = g_cancellable_new();
++    if (priv->btn_run)
++        gtk_widget_set_sensitive(priv->btn_run, FALSE);
++    if (priv->lbl_kpi_rec_val)
++        gtk_label_set_text(priv->lbl_kpi_rec_val, _("Optimizing retirement plan..."));
++
++    auto* payload = new PlannerTaskPayload(priv->owner_page, read_plan_input_from_ui(priv));
++    GTask* task = g_task_new(nullptr, priv->plan_cancel, on_planner_task_done, nullptr);
++    g_task_set_task_data(task, payload, [](gpointer p) { delete static_cast<PlannerTaskPayload*>(p); });
++    g_task_run_in_thread(task, planner_task_worker);
++    g_object_unref(task);
++}
+@@ -2650,2 +2782,30 @@
++static void
++on_owner_edited(GtkCellRendererText*, gchar* path_str, gchar* new_text, gpointer user_data)
++{
++    auto* priv = static_cast<GncPluginPageRetirementPrivate*>(user_data);
++    GtkTreePath* sort_path = gtk_tree_path_new_from_string(path_str);
++    GtkTreeIter sort_iter;
++    GtkTreeModel* top_model = priv->acct_sort ? GTK_TREE_MODEL(priv->acct_sort) : GTK_TREE_MODEL(priv->acct_filter);
++    if (gtk_tree_model_get_iter(top_model, &sort_iter, sort_path))
++    {
++        GtkTreeIter filt_iter;
++        if (priv->acct_sort)
++            gtk_tree_model_sort_convert_iter_to_child_iter(priv->acct_sort, &filt_iter, &sort_iter);
++        else
++            filt_iter = sort_iter;
++        GtkTreeIter child_iter;
++        gtk_tree_model_filter_convert_iter_to_child_iter(priv->acct_filter, &child_iter, &filt_iter);
++        int orig_idx = -1;
++        gtk_tree_model_get(GTK_TREE_MODEL(priv->acct_store), &child_iter, ACCT_COL_ORIG_IDX, &orig_idx, -1);
++        const bool is_sp = (g_strcmp0(new_text, "Spouse") == 0);
++        if (orig_idx >= 0 && orig_idx < static_cast<int>(priv->accounts.size()))
++            priv->accounts[static_cast<size_t>(orig_idx)].spouse_owned = is_sp;
++        gtk_list_store_set(priv->acct_store, &child_iter, ACCT_COL_OWNER_STR, is_sp ? "Spouse" : "Primary", -1);
++        update_bucket_summary_label(priv);
++        run_planner(priv);
++    }
++    gtk_tree_path_free(sort_path);
++}
++
+ static GtkSpinButton*
+ add_spin_row(GtkGrid* grid, int& row, const char* label_txt,
+@@ -2742,2 +2902,3 @@
+     GtkWidget* btn_run = gtk_button_new_with_label(_("Run Optimization"));
++    priv->btn_run = btn_run;
+     gtk_style_context_add_class(gtk_widget_get_style_context(btn_run), "suggested-action");
+@@ -2892,3 +3053,11 @@
+     priv->chk_aca_cliff = GTK_CHECK_BUTTON(gtk_check_button_new_with_label(_("Enforce 400% FPL ACA Cliff")));
+     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(priv->chk_aca_cliff), TRUE);
+     gtk_grid_attach(g_mkt, GTK_WIDGET(priv->chk_aca_cliff), 0, r3++, 2, 1);
++    priv->spin_aca_hh_size = add_spin_row(g_mkt, r3, _("ACA Household Size (0=auto)"), 0, 12, 1, 0);
++    priv->chk_early_penalty = GTK_CHECK_BUTTON(gtk_check_button_new_with_label(_("Model 10% Pre-59.5 Early Penalty")));
++    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(priv->chk_early_penalty), TRUE);
++    gtk_grid_attach(g_mkt, GTK_WIDGET(priv->chk_early_penalty), 0, r3++, 2, 1);
++    priv->chk_rule_of_55 = GTK_CHECK_BUTTON(gtk_check_button_new_with_label(_("Primary Rule of 55 Exempt (>=55)")));
++    gtk_grid_attach(g_mkt, GTK_WIDGET(priv->chk_rule_of_55), 0, r3++, 2, 1);
++    priv->chk_sp_rule_of_55 = GTK_CHECK_BUTTON(gtk_check_button_new_with_label(_("Spouse Rule of 55 Exempt (>=55)")));
++    gtk_grid_attach(g_mkt, GTK_WIDGET(priv->chk_sp_rule_of_55), 0, r3++, 2, 1);
+@@ -3068,3 +3237,3 @@
+     // Tab 4: Account Mapping (filterable, with Include checkbox & bulk selection)
+     priv->acct_store = gtk_list_store_new(NUM_ACCT_COLS,
+-        G_TYPE_BOOLEAN, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_INT, G_TYPE_INT);
++        G_TYPE_BOOLEAN, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_INT, G_TYPE_INT, G_TYPE_STRING);
+@@ -3146,4 +3315,21 @@
+     GtkTreeViewColumn* bkt_col = gtk_tree_view_column_new_with_attributes(
+         _("Tax Bucket (Click to Override)"), combo_rend, "text", ACCT_COL_BUCKET_STR, nullptr);
+     gtk_tree_view_column_set_sort_column_id(bkt_col, ACCT_COL_BUCKET_STR);
+     gtk_tree_view_append_column(GTK_TREE_VIEW(acct_tv), bkt_col);
++
++    GtkListStore* owner_model = gtk_list_store_new(1, G_TYPE_STRING);
++    for (const char* lbl : {"Primary", "Spouse"})
++    {
++        GtkTreeIter it;
++        gtk_list_store_append(owner_model, &it);
++        gtk_list_store_set(owner_model, &it, 0, lbl, -1);
++    }
++    GtkCellRenderer* owner_rend = gtk_cell_renderer_combo_new();
++    g_object_set(owner_rend, "model", owner_model, "text-column", 0,
++                 "editable", TRUE, "has-entry", FALSE, nullptr);
++    g_object_unref(owner_model);
++    g_signal_connect(owner_rend, "edited", G_CALLBACK(on_owner_edited), priv);
++    GtkTreeViewColumn* owner_col = gtk_tree_view_column_new_with_attributes(
++        _("Owner"), owner_rend, "text", ACCT_COL_OWNER_STR, nullptr);
++    gtk_tree_view_column_set_sort_column_id(owner_col, ACCT_COL_OWNER_STR);
++    gtk_tree_view_append_column(GTK_TREE_VIEW(acct_tv), owner_col);
+@@ -3420,1 +3605,7 @@
++        if (priv->plan_cancel)
++        {
++            g_cancellable_cancel(priv->plan_cancel);
++            g_object_unref(priv->plan_cancel);
++            priv->plan_cancel = nullptr;
++        }
+         if (priv->ai_cancel)
