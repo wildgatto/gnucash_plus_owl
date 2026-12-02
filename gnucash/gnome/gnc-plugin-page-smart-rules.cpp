@@ -634,6 +634,121 @@ on_scan_uncategorized_clicked(GtkButton*, gpointer user_data)
     gtk_label_set_text(priv->lbl_ai_banner, buf);
 }
 
+static bool
+looks_like_messy_bank_payee(const std::string& s)
+{
+    if (s.size() < 4) return false;
+    int digits = 0;
+    int upper = 0;
+    int letters = 0;
+    for (unsigned char c : s)
+    {
+        if (std::isdigit(c)) ++digits;
+        if (std::isalpha(c))
+        {
+            ++letters;
+            if (std::isupper(c)) ++upper;
+        }
+    }
+    if (digits >= 3) return true;
+    if (letters >= 6 && upper == letters) return true;
+    if (s.find('*') != std::string::npos || s.find('#') != std::string::npos) return true;
+    return false;
+}
+
+static void
+on_scan_messy_payees_clicked(GtkButton*, gpointer user_data)
+{
+    auto* priv = static_cast<GncPluginPageSmartRulesPrivate*>(user_data);
+    priv->state->queue.clear();
+    priv->state->book_accounts = collect_book_target_accounts();
+    populate_account_combo(priv->combo_account, priv->state->book_accounts);
+
+    QofBook* book = gnc_get_current_book();
+    if (!book) return;
+    Account* root = gnc_book_get_root_account(book);
+    if (!root) return;
+
+    const time64 cutoff = static_cast<time64>(std::time(nullptr)) - static_cast<time64>(180) * 86400;
+    int tier1_hits = 0;
+
+    GList* all = gnc_account_get_descendants_sorted(root);
+    for (GList* n = all; n; n = n->next)
+    {
+        Account* a = GNC_ACCOUNT(n->data);
+        if (!a || xaccAccountGetPlaceholder(a)) continue;
+        GNCAccountType t = xaccAccountGetType(a);
+        if (t != ACCT_TYPE_EXPENSE) continue;
+
+        gchar* cur_acct_fn = gnc_account_get_full_name(a);
+        std::string cur_acct_str = cur_acct_fn ? cur_acct_fn : "";
+        g_free(cur_acct_fn);
+
+        for (GList* sl = xaccAccountGetSplitList(a); sl; sl = sl->next)
+        {
+            Split* sp = GNC_SPLIT(sl->data);
+            Transaction* tr = xaccSplitGetParent(sp);
+            if (!tr) continue;
+            time64 tpost = xaccTransGetDate(tr);
+            if (tpost < cutoff) continue;
+
+            const char* desc = xaccTransGetDescription(tr);
+            std::string raw_desc = desc ? desc : "";
+            if (!looks_like_messy_bank_payee(raw_desc))
+                continue;
+
+            double val = std::abs(gnc_numeric_to_double(xaccSplitGetValue(sp)));
+            if (val < 0.01) continue;
+
+            const char* memo = xaccSplitGetMemo(sp);
+            GDateTime* dt = g_date_time_new_from_unix_local(static_cast<gint64>(tpost));
+            gchar* dstr = dt ? g_date_time_format(dt, "%Y-%m-%d") : nullptr;
+            if (dt) g_date_time_unref(dt);
+
+            QueueRow row;
+            row.trans = tr;
+            row.imbalance_split = sp;
+            row.date_str = dstr ? dstr : "";
+            g_free(dstr);
+            row.raw_payee = raw_desc;
+            row.memo = memo ? memo : "";
+            row.amount = val;
+
+            auto m = evaluate_rules(priv->state->rules, row.raw_payee, row.memo, row.amount);
+            if (m.matched && !m.clean_payee.empty() && m.clean_payee != row.raw_payee)
+            {
+                row.apply = true;
+                row.suggested_payee = m.clean_payee;
+                row.suggested_account = m.target_account.empty() ? cur_acct_str : m.target_account;
+                row.source_tier = "Tier 1: Smart Rule";
+                row.confidence = 1.0;
+                ++tier1_hits;
+            }
+            else
+            {
+                row.apply = false;
+                row.suggested_account = cur_acct_str;
+                row.source_tier = "Tier 4: Messy Payee";
+                row.confidence = 0.0;
+            }
+            priv->state->queue.push_back(std::move(row));
+            if (priv->state->queue.size() >= 60)
+                break;
+        }
+        if (priv->state->queue.size() >= 60)
+            break;
+    }
+    g_list_free(all);
+
+    refresh_queue_store(priv);
+    char buf[220];
+    std::snprintf(buf, sizeof(buf),
+                  "Scanned %zu recent messy bank payee(s) (last 180d): %d matched by Smart Rules, %zu ready for Local Ollama rename/cleanup.",
+                  priv->state->queue.size(), tier1_hits,
+                  priv->state->queue.size() - static_cast<size_t>(tier1_hits));
+    gtk_label_set_text(priv->lbl_ai_banner, buf);
+}
+
 struct OllamaBatchCtx
 {
     std::shared_ptr<bool> alive;
@@ -692,30 +807,45 @@ on_ollama_batch_done(GObject* source, GAsyncResult* res, gpointer user_data)
         return;
     }
 
-    auto suggestions = parse_ollama_categorize_response(body, priv->state->book_accounts);
-    int applied_cnt = 0;
-    for (const auto& s : suggestions)
-    {
-        if (s.id >= 0 && s.id < static_cast<int>(priv->state->queue.size()))
-        {
-            auto& row = priv->state->queue[static_cast<size_t>(s.id)];
-            if (!s.clean_payee.empty())
-                row.suggested_payee = s.clean_payee;
-            if (!s.account.empty())
-                row.suggested_account = s.account;
-            row.confidence = s.confidence;
-            row.source_tier = "Tier 3: Local Ollama";
-            row.apply = (!row.suggested_account.empty() && s.confidence >= ctx->min_conf);
-            ++applied_cnt;
-        }
-    }
-    refresh_queue_store(priv);
+            auto suggestions = parse_ollama_categorize_response(body, priv->state->book_accounts);
+            int applied_cnt = 0;
+            for (const auto& s : suggestions)
+            {
+                if (s.id >= 0 && s.id < static_cast<int>(priv->state->queue.size()))
+                {
+                    auto& row = priv->state->queue[static_cast<size_t>(s.id)];
+                    bool changed_payee = (!s.clean_payee.empty() && s.clean_payee != row.raw_payee);
+                    if (!s.clean_payee.empty())
+                        row.suggested_payee = s.clean_payee;
+                    if (!s.account.empty())
+                        row.suggested_account = s.account;
+                    row.confidence = s.confidence;
+                    row.source_tier = "Tier 3: Local Ollama";
+                    row.apply = ((changed_payee || !s.account.empty()) && s.confidence >= ctx->min_conf);
+                    ++applied_cnt;
+                }
+            }
+            refresh_queue_store(priv);
 
-    char msg[192];
-    std::snprintf(msg, sizeof(msg),
-                  "Local Ollama categorized %d unmatched transaction(s). Review suggestions and click 'Apply Checked to Book'.",
-                  applied_cnt);
-    gtk_label_set_text(priv->lbl_ai_banner, msg);
+            if (applied_cnt == 0)
+            {
+                std::string snip = body.substr(0, std::min<size_t>(body.size(), 180));
+                for (char& ch : snip)
+                    if (ch == '
+    ' || ch == '
+    ') ch = ' ';
+                std::string msg = "Local Ollama returned 0 usable suggestions. Raw preview: " + snip;
+                gtk_label_set_text(priv->lbl_ai_banner, msg.c_str());
+            }
+            else
+            {
+                char msg[192];
+                std::snprintf(msg, sizeof(msg),
+                              "Local Ollama returned %d suggestion(s). Review and click 'Apply Checked to Book' or 'Promote Row to Smart Rule'.",
+                              applied_cnt);
+                gtk_label_set_text(priv->lbl_ai_banner, msg);
+            }
+
 }
 
 static void
@@ -732,7 +862,8 @@ on_run_ollama_clicked(GtkButton*, gpointer user_data)
     }
 
     std::vector<AiCatItem> batch;
-    for (size_t i = 0; i < priv->state->queue.size() && batch.size() < 25; ++i)
+    for (size_t i = 0; i < priv->state->queue.size() && batch.size() < 15; ++i)
+
     {
         const auto& q = priv->state->queue[i];
         if (q.source_tier.find("Tier 1") != std::string::npos)
@@ -753,7 +884,8 @@ on_run_ollama_clicked(GtkButton*, gpointer user_data)
     if (model.empty()) model = "qwen3:8b";
 
     int timeout_sec = gtk_spin_button_get_value_as_int(priv->spin_timeout_sec);
-    soup_session_set_timeout(priv->state->soup, static_cast<guint>(std::clamp(timeout_sec, 2, 60)));
+    soup_session_set_timeout(priv->state->soup, static_cast<guint>(std::clamp(timeout_sec, 2, 120)));
+
 
     if (priv->state->ai_cancel)
     {
@@ -1195,8 +1327,9 @@ gnc_plugin_page_smart_rules_create_widget(GncPluginPage* plugin_page)
         gtk_combo_box_text_append_text(priv->combo_ollama_model, m);
     gtk_entry_set_text(priv->entry_ollama_model, "qwen3:8b");
 
-    priv->spin_timeout_sec = GTK_SPIN_BUTTON(gtk_spin_button_new_with_range(2, 60, 1));
-    gtk_spin_button_set_value(priv->spin_timeout_sec, 10);
+    priv->spin_timeout_sec = GTK_SPIN_BUTTON(gtk_spin_button_new_with_range(2, 120, 5));
+    gtk_spin_button_set_value(priv->spin_timeout_sec, 30);
+
     priv->spin_min_conf = GTK_SPIN_BUTTON(gtk_spin_button_new_with_range(0.10, 1.00, 0.05));
     gtk_spin_button_set_digits(priv->spin_min_conf, 2);
     gtk_spin_button_set_value(priv->spin_min_conf, 0.70);
@@ -1214,8 +1347,11 @@ gnc_plugin_page_smart_rules_create_widget(GncPluginPage* plugin_page)
     gtk_box_pack_start(GTK_BOX(tab_ai), agrid, FALSE, FALSE, 0);
 
     GtkWidget* qbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    GtkWidget* b_scan = gtk_button_new_with_label(_("Scan Uncategorized / Imbalance Splits"));
+    GtkWidget* b_scan = gtk_button_new_with_label(_("Scan Uncategorized"));
+    GtkWidget* b_messy = gtk_button_new_with_label(_("Scan Messy Payees (180d)"));
+    g_signal_connect(b_messy, "clicked", G_CALLBACK(on_scan_messy_payees_clicked), priv);
     priv->btn_run_ollama = gtk_button_new_with_label(_("Ask Local Ollama (Batch)"));
+
     gtk_style_context_add_class(gtk_widget_get_style_context(priv->btn_run_ollama), "suggested-action");
     GtkWidget* b_apply = gtk_button_new_with_label(_("Apply Checked to Book"));
     GtkWidget* b_prom = gtk_button_new_with_label(_("Promote Row to Smart Rule"));
@@ -1224,7 +1360,9 @@ gnc_plugin_page_smart_rules_create_widget(GncPluginPage* plugin_page)
     g_signal_connect(b_apply, "clicked", G_CALLBACK(on_apply_queue_clicked), priv);
     g_signal_connect(b_prom, "clicked", G_CALLBACK(on_promote_to_rule_clicked), priv);
     gtk_box_pack_start(GTK_BOX(qbar), b_scan, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(qbar), b_messy, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(qbar), priv->btn_run_ollama, FALSE, FALSE, 0);
+
     gtk_box_pack_end(GTK_BOX(qbar), b_apply, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(qbar), b_prom, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(tab_ai), qbar, FALSE, FALSE, 2);

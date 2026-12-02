@@ -83,3 +83,21 @@ TEST(SmartRulesEngine, OllamaStructuredRequestAndHallucinationFilter)
     EXPECT_EQ(out[1].clean_payee, "Unknown Vendor");
     EXPECT_TRUE(out[1].account.empty());
 }
+TEST(SmartRulesEngine, OllamaMarkdownFenceStringIdAndLeafAccountFallback)
+{
+    std::vector<std::string> valid_accts = {
+        "Expenses:Food:Groceries",
+        "Expenses:Auto:Fuel"
+    };
+    std::string req = build_ollama_categorize_request("qwen3:8b", {{0, "PUBLIX #412", "", 55.0}}, valid_accts);
+    EXPECT_NE(req.find("\"think\":false"), std::string::npos);
+    EXPECT_NE(req.find("\"format\":\"json\""), std::string::npos);
+
+    std::string fenced_resp =
+        R"({"message":{"role":"assistant","content":"```json\n{\"results\":[{\"id\":\"0\",\"clean_payee\":\"Publix\",\"account\":\"Groceries\",\"confidence\":0.91}]}\n```"}})";
+    auto out = parse_ollama_categorize_response(fenced_resp, valid_accts);
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out[0].id, 0);
+    EXPECT_EQ(out[0].clean_payee, "Publix");
+    EXPECT_EQ(out[0].account, "Expenses:Food:Groceries");
+}

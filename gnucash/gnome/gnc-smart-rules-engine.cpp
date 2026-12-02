@@ -16,7 +16,9 @@
 #include <cmath>
 #include <numeric>
 #include <regex>
+#include <unordered_map>
 #include <unordered_set>
+
 
 #include <nlohmann/json.hpp>
 
@@ -190,54 +192,46 @@ std::string build_ollama_categorize_request(
         acct_arr.push_back(a);
 
     const std::string sys_prompt =
-        "You are a fast, deterministic personal-finance transaction categorizer. "
-        "For each input transaction, clean up cryptic bank/OFX payee text into a concise merchant name "
-        "(`clean_payee`), choose the single best matching account from the provided `allowed_accounts` list "
-        "(`account`), and return a confidence score between 0.0 and 1.0 (`confidence`). "
-        "Never invent an account name outside `allowed_accounts`.";
+        "You are a fast, deterministic personal-finance transaction cleaner and categorizer. "
+        "Return ONLY a JSON object with a single key \"results\" containing an array of objects: "
+        "{\"results\":[{\"id\":0,\"clean_payee\":\"Merchant Name\",\"account\":\"Expenses:...\",\"confidence\":0.92}]}.\n"
+        "RULES:\n"
+        "1. Always shorten cryptic bank/OFX strings into a clean human merchant name in `clean_payee` "
+        "(strip POS, DEBIT-DC, ACH, card numbers, store #s, phone numbers, and city/state). "
+        "Examples: \"POS DEBIT-DC 3355 MCDONALDS 36605 ORLANDO FL\" -> \"McDonald's\"; "
+        "\"AMZN Mktp US*2K9\" -> \"Amazon\"; \"ACH AUTOPAY FRONTIER COMM #9921\" -> \"Frontier\".\n"
+        "2. Set `account` to the exact best-matching string from `allowed_accounts` (or \"\" if none fit).\n"
+        "3. Set `confidence` between 0.0 and 1.0. Include one result object for every input `id`.";
 
     json user_obj = {
         {"allowed_accounts", acct_arr},
         {"transactions", tx_arr}
     };
 
-    json account_prop = {{"type", "string"}};
-    if (!candidate_accounts.empty() && candidate_accounts.size() <= 150)
-        account_prop["enum"] = acct_arr;
-
-    json schema = {
-        {"type", "object"},
-        {"properties", {
-            {"results", {
-                {"type", "array"},
-                {"items", {
-                    {"type", "object"},
-                    {"properties", {
-                        {"id", {{"type", "integer"}}},
-                        {"clean_payee", {{"type", "string"}}},
-                        {"account", account_prop},
-                        {"confidence", {{"type", "number"}}}
-                    }},
-                    {"required", json::array({"id", "clean_payee", "account", "confidence"})}
-                }}
-            }}
-        }},
-        {"required", json::array({"results"})}
-    };
-
     json req = {
         {"model", model},
         {"stream", false},
-        {"format", std::move(schema)},
+        {"format", "json"},
         {"options", {
             {"temperature", 0.0},
-            {"num_predict", 2048}
+            {"num_predict", 4096}
         }},
         {"messages", json::array({
             {{"role", "system"}, {"content", sys_prompt}},
             {{"role", "user"}, {"content", user_obj.dump()}}
         })}
     };
+
+    // Disable thinking mode on Qwen3 / DeepSeek thinking models so reasoning tokens
+    // do not consume num_predict or stall fast batch categorization.
+    const std::string low_model = to_lower(model);
+    if (low_model.find("qwen3") != std::string::npos ||
+        low_model.find("deepseek") != std::string::npos ||
+        low_model.find("r1") != std::string::npos)
+    {
+        req["think"] = false;
+    }
+
     return req.dump();
 }
 
@@ -261,26 +255,95 @@ std::vector<AiCatSuggestion> parse_ollama_categorize_response(
     else
         return out;
 
-    const auto inner = nlohmann::json::parse(content, nullptr, false);
-    if (inner.is_discarded() || !inner.is_object() || !inner.contains("results") || !inner["results"].is_array())
+    // Strip optional markdown code fences or leading/trailing prose around the JSON object
+    auto parse_inner = [](const std::string& raw) -> nlohmann::json {
+        auto j = nlohmann::json::parse(raw, nullptr, false);
+        if (!j.is_discarded())
+            return j;
+        size_t b = raw.find('{');
+        size_t e = raw.rfind('}');
+        if (b != std::string::npos && e != std::string::npos && e > b)
+            return nlohmann::json::parse(raw.substr(b, e - b + 1), nullptr, false);
+        size_t ab = raw.find('[');
+        size_t ae = raw.rfind(']');
+        if (ab != std::string::npos && ae != std::string::npos && ae > ab)
+            return nlohmann::json::parse(raw.substr(ab, ae - ab + 1), nullptr, false);
+        return nlohmann::json::value_t::discarded;
+    };
+
+    const auto inner = parse_inner(content);
+    if (inner.is_discarded())
         return out;
 
-    std::unordered_set<std::string> allowed(valid_accounts.begin(), valid_accounts.end());
-    const bool enforce_allowed = !allowed.empty();
+    const nlohmann::json* arr = nullptr;
+    if (inner.is_object() && inner.contains("results") && inner["results"].is_array())
+        arr = &inner["results"];
+    else if (inner.is_array())
+        arr = &inner;
+    if (!arr)
+        return out;
 
-    for (const auto& item : inner["results"])
+    // Build exact (case-insensitive) and unique-leaf lookup tables for valid accounts
+    std::unordered_map<std::string, std::string> exact_lc;
+    std::unordered_map<std::string, std::string> leaf_lc;
+    std::unordered_set<std::string> ambiguous_leaf;
+    for (const auto& a : valid_accounts)
     {
-        if (!item.is_object())
+        exact_lc[to_lower(a)] = a;
+        size_t colon = a.rfind(':');
+        std::string leaf = to_lower(colon != std::string::npos ? a.substr(colon + 1) : a);
+        if (!leaf.empty())
+        {
+            if (leaf_lc.count(leaf))
+                ambiguous_leaf.insert(leaf);
+            else
+                leaf_lc[leaf] = a;
+        }
+    }
+    const bool enforce_allowed = !valid_accounts.empty();
+
+    auto resolve_account = [&](const std::string& cand) -> std::string {
+        if (cand.empty() || !enforce_allowed)
+            return cand;
+        std::string lc = to_lower(cand);
+        if (auto it = exact_lc.find(lc); it != exact_lc.end())
+            return it->second;
+        size_t colon = lc.rfind(':');
+        std::string leaf = (colon != std::string::npos) ? lc.substr(colon + 1) : lc;
+        if (!ambiguous_leaf.count(leaf))
+        {
+            if (auto it = leaf_lc.find(leaf); it != leaf_lc.end())
+                return it->second;
+        }
+        return {};
+    };
+
+    for (const auto& item : *arr)
+    {
+        if (!item.is_object() || !item.contains("id"))
             continue;
-        if (!item.contains("id") || !item["id"].is_number_integer())
+        int parsed_id = -1;
+        if (item["id"].is_number_integer())
+            parsed_id = item["id"].get<int>();
+        else if (item["id"].is_string())
+        {
+            try { parsed_id = std::stoi(item["id"].get<std::string>()); }
+            catch (...) { continue; }
+        }
+        else
             continue;
+
         AiCatSuggestion s;
-        s.id = item["id"].get<int>();
-        s.clean_payee = item.value("clean_payee", "");
-        s.account = item.value("account", "");
-        s.confidence = std::clamp(item.value("confidence", 0.0), 0.0, 1.0);
-        if (enforce_allowed && !s.account.empty() && allowed.find(s.account) == allowed.end())
-            s.account.clear(); // Reject hallucinated account name
+        s.id = parsed_id;
+        if (item.contains("clean_payee") && item["clean_payee"].is_string())
+            s.clean_payee = item["clean_payee"].get<std::string>();
+        if (item.contains("account") && item["account"].is_string())
+            s.account = resolve_account(item["account"].get<std::string>());
+        if (item.contains("confidence") && item["confidence"].is_number())
+            s.confidence = std::clamp(item["confidence"].get<double>(), 0.0, 1.0);
+        else
+            s.confidence = 0.85;
+
         if (!s.clean_payee.empty() || !s.account.empty())
             out.push_back(std::move(s));
     }
