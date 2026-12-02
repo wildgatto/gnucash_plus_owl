@@ -75,10 +75,31 @@ set (test_retirement_engine_LIBS
 )
 
 gnc_add_test (test-retirement-engine
-  "${test_retirement_engine_SOURCES}"
-  test_retirement_engine_INCLUDE_DIRS
-  test_retirement_engine_LIBS
+    "${test_retirement_engine_SOURCES}"
+    test_retirement_engine_INCLUDE_DIRS
+    test_retirement_engine_LIBS
 )
+
+set (test_dashboard_engine_SOURCES
+    gtest-dashboard-engine.cpp
+    ${CMAKE_SOURCE_DIR}/gnucash/gnome/gnc-dashboard-engine.cpp
+)
+
+set (test_dashboard_engine_INCLUDE_DIRS
+    ${CMAKE_SOURCE_DIR}/gnucash/gnome
+)
+
+set (test_dashboard_engine_LIBS
+    gtest
+    gtest_main
+)
+
+gnc_add_test (test-dashboard-engine
+    "${test_dashboard_engine_SOURCES}"
+    test_dashboard_engine_INCLUDE_DIRS
+    test_dashboard_engine_LIBS
+)
+
 
 set_dist_list(test_gnome_DIST
   CMakeLists.txt
@@ -87,4 +108,6 @@ set_dist_list(test_gnome_DIST
   ${test_gnome_SOURCES}
   ${test_assistant-stock-transaction_SOURCES}
   gtest-retirement-engine.cpp
+  gtest-dashboard-engine.cpp
+
 )

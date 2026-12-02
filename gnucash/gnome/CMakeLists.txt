@@ -52,10 +52,14 @@ set (gnc_gnome_noinst_HEADERS
   gnc-plugin-page-register-sort.hpp
   gnc-plugin-page-report.h
   gnc-plugin-page-retirement.h
+  gnc-plugin-page-dashboard.h
   gnc-plugin-page-estate.h
+
   gnc-plugin-page-sx-list.h
   gnc-owl-ai-client.hpp
+  gnc-dashboard-engine.hpp
   gnc-retirement-engine.hpp
+
 
   gnc-split-reg.h
   reconcile-view.h
@@ -126,9 +130,13 @@ set (gnc_gnome_SOURCES
   gnc-plugin-page-register-filter.cpp
   gnc-plugin-page-register-sort.cpp
   gnc-plugin-page-retirement.cpp
+  gnc-plugin-page-dashboard.cpp
   gnc-plugin-page-estate.cpp
+
   gnc-owl-ai-client.cpp
+  gnc-dashboard-engine.cpp
   gnc-retirement-engine.cpp
+
 
   gnc-plugin-page-report.cpp
   gnc-plugin-page-sx-list.cpp

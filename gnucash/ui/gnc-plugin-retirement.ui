@@ -2,6 +2,11 @@
 <interface>
   <menu id="ToolsPlaceholder1">
     <item>
+      <attribute name="label" translatable="yes">Home _Dashboard &amp; Bill Radar</attribute>
+      <attribute name="action">gnc-plugin-retirement-actions.ToolsDashboardAction</attribute>
+      <attribute name="tooltip" translatable="yes">Open Unified Home Dashboard, Cashflow Sankey, and Subscription Bill Radar</attribute>
+    </item>
+    <item>
       <attribute name="label" translatable="yes">_Retirement Planner (Owl)…</attribute>
       <attribute name="action">gnc-plugin-retirement-actions.ToolsRetirementPlannerAction</attribute>
       <attribute name="tooltip" translatable="yes">Open the standalone Owl-style retirement income &amp; tax optimization planner</attribute>
