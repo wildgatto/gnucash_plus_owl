@@ -30,7 +30,7 @@
 #include <glib/gi18n.h>
 #include <glib/gstdio.h>
 #include <cairo.h>
-#include <libsoup/soup.h>
+
 
 #include <algorithm>
 #include <cmath>
@@ -46,7 +46,9 @@
 #include "gnc-icons.h"
 #include "gnc-plugin-page-retirement.h"
 #include "gnc-plugin-retirement.h"
+#include "gnc-owl-ai-client.hpp"
 #include "gnc-retirement-engine.hpp"
+
 #include "gnc-session.h"
 #include "gnc-state.h"
 #include "gnc-ui-util.h"
@@ -158,9 +160,26 @@ std::string fmt_table_dollar(double v)
 
 } // namespace
 
+struct RetirementPageState
+{
+    std::vector<MappedAccount> accounts;
+    std::vector<CashflowEvent> events;
+    std::string last_plan_path;
+    PlanInput last_input;
+    PlanResult last_result;
+    std::vector<StressScenarioResult> last_stress;
+    HistoricalSummary last_historical;
+    PlanInput snap_input;
+    PlanResult snap_result;
+    PlanInput ai_suggested_input;
+    std::vector<std::pair<std::string, std::string>> ai_chat_history;
+    gnc::owl::OwlAiClient ai_client;
+};
+
 struct GncPluginPageRetirementPrivate
 {
     GncPluginPageRetirement* owner_page = nullptr;
+
     GtkWidget* root_widget = nullptr;
     GtkWidget* left_panel = nullptr;
 
@@ -288,17 +307,9 @@ struct GncPluginPageRetirementPrivate
     GtkListStore* ss_be_store = nullptr;
     GtkTreeViewColumn* sens_cols[6] = {};
 
-    std::vector<MappedAccount> accounts;
-    std::vector<CashflowEvent> events;
-    std::string last_plan_path;
-    PlanInput last_input;
-    PlanResult last_result;
-    std::vector<StressScenarioResult> last_stress;
-    HistoricalSummary last_historical;
+    RetirementPageState* state = nullptr;
     bool has_snapshot = false;
 
-    PlanInput snap_input;
-    PlanResult snap_result;
 
     // Ask Owl AI Advisor
     GtkComboBoxText* combo_ai_provider = nullptr;
@@ -318,14 +329,9 @@ struct GncPluginPageRetirementPrivate
     GtkWidget* btn_ai_stop = nullptr;
     GtkWidget* btn_run = nullptr;
     GCancellable* plan_cancel = nullptr;
-    SoupSession* soup_session = nullptr;
-    GCancellable* ai_cancel = nullptr;
-    GCancellable* ai_models_cancel = nullptr;
-
     bool updating_ai_ui = false;
     bool has_ai_suggestion = false;
-    PlanInput ai_suggested_input;
-    std::vector<std::pair<std::string, std::string>> ai_chat_history;
+
 };
 
 G_DEFINE_TYPE_WITH_PRIVATE(GncPluginPageRetirement, gnc_plugin_page_retirement, GNC_TYPE_PLUGIN_PAGE)
@@ -372,20 +378,7 @@ gnc_plugin_page_retirement_init(GncPluginPageRetirement* page)
 {
     auto priv = GNC_PLUGIN_PAGE_RETIREMENT_GET_PRIVATE(page);
     priv->owner_page = page;
-    new (&priv->accounts) std::vector<MappedAccount>();
-
-    new (&priv->events) std::vector<CashflowEvent>();
-    new (&priv->last_plan_path) std::string();
-    new (&priv->last_input) PlanInput();
-    new (&priv->last_result) PlanResult();
-    new (&priv->last_stress) std::vector<StressScenarioResult>();
-    new (&priv->last_historical) HistoricalSummary();
-    new (&priv->snap_input) PlanInput();
-
-    new (&priv->snap_result) PlanResult();
-    new (&priv->ai_suggested_input) PlanInput();
-    new (&priv->ai_chat_history) std::vector<std::pair<std::string, std::string>>();
-
+    priv->state = new RetirementPageState();
     gnc_plugin_page_add_book(GNC_PLUGIN_PAGE(page), gnc_get_current_book());
 }
 
@@ -394,20 +387,11 @@ gnc_plugin_page_retirement_finalize(GObject* object)
 {
     auto page = GNC_PLUGIN_PAGE_RETIREMENT(object);
     auto priv = GNC_PLUGIN_PAGE_RETIREMENT_GET_PRIVATE(page);
-    priv->accounts.~vector();
-    priv->events.~vector();
-    priv->last_plan_path.~basic_string();
-    priv->last_input.~PlanInput();
-    priv->last_result.~PlanResult();
-    priv->last_stress.~vector();
-    priv->last_historical.~HistoricalSummary();
-    priv->snap_input.~PlanInput();
-
-    priv->snap_result.~PlanResult();
-    priv->ai_suggested_input.~PlanInput();
-    priv->ai_chat_history.~vector();
+    delete priv->state;
+    priv->state = nullptr;
     G_OBJECT_CLASS(gnc_plugin_page_retirement_parent_class)->finalize(object);
 }
+
 
 static AccountBuckets
 compute_buckets_from_accounts(const std::vector<MappedAccount>& accounts)
@@ -446,7 +430,7 @@ compute_buckets_from_accounts(const std::vector<MappedAccount>& accounts)
 static void
 update_bucket_summary_label(GncPluginPageRetirementPrivate* priv)
 {
-    AccountBuckets b = compute_buckets_from_accounts(priv->accounts);
+    AccountBuckets b = compute_buckets_from_accounts(priv->state->accounts);
     std::string txt = "<b>Balances:</b> "
         + std::string("Taxable ") + fmt_currency(b.taxable)
         + " • 401k/IRA " + fmt_currency(b.tax_deferred + b.spouse_tax_deferred)
@@ -459,11 +443,11 @@ update_bucket_summary_label(GncPluginPageRetirementPrivate* priv)
     if (priv->lbl_acct_count)
     {
         size_t inc = 0;
-        for (const auto& a : priv->accounts)
+        for (const auto& a : priv->state->accounts)
             if (a.included && a.bucket != TaxBucket::Excluded)
                 ++inc;
         char buf[64];
-        std::snprintf(buf, sizeof(buf), "%zu / %zu included", inc, priv->accounts.size());
+        std::snprintf(buf, sizeof(buf), "%zu / %zu included", inc, priv->state->accounts.size());
         gtk_label_set_text(priv->lbl_acct_count, buf);
     }
 }
@@ -503,9 +487,9 @@ static void
 sync_acct_store_from_accounts(GncPluginPageRetirementPrivate* priv)
 {
     gtk_list_store_clear(priv->acct_store);
-    for (size_t i = 0; i < priv->accounts.size(); ++i)
+    for (size_t i = 0; i < priv->state->accounts.size(); ++i)
     {
-        const auto& ma = priv->accounts[i];
+        const auto& ma = priv->state->accounts[i];
         GtkTreeIter iter;
         gtk_list_store_append(priv->acct_store, &iter);
         std::string bal_str = fmt_table_dollar(ma.balance);
@@ -526,13 +510,13 @@ sync_acct_store_from_accounts(GncPluginPageRetirementPrivate* priv)
 static void
 refresh_accounts_from_book(GncPluginPageRetirementPrivate* priv)
 {
-    priv->accounts.clear();
+    priv->state->accounts.clear();
     QofBook* book = gnc_get_current_book();
     if (book)
     {
         Account* root = gnc_book_get_root_account(book);
         if (root)
-            gnc_account_foreach_descendant(root, collect_account_cb, &priv->accounts);
+            gnc_account_foreach_descendant(root, collect_account_cb, &priv->state->accounts);
     }
     sync_acct_store_from_accounts(priv);
 }
@@ -544,7 +528,7 @@ format_bucket_accounts_tooltip(GncPluginPageRetirementPrivate* priv,
     auto list_bucket = [&](TaxBucket target, const char* heading) -> std::string {
         std::string out = heading;
         int count = 0;
-        for (const auto& a : priv->accounts)
+        for (const auto& a : priv->state->accounts)
         {
             if (!a.included || a.bucket != target) continue;
             out += "\n• " + a.full_name + " (" + fmt_currency(a.balance) + ")";
@@ -561,7 +545,7 @@ format_bucket_accounts_tooltip(GncPluginPageRetirementPrivate* priv,
         {
             std::string out = "All Included Portfolio Accounts:";
             int count = 0;
-            for (const auto& a : priv->accounts)
+            for (const auto& a : priv->state->accounts)
             {
                 if (!a.included || a.bucket == TaxBucket::Excluded) continue;
                 out += "\n• [" + std::string(bucket_label(a.bucket)) + "] " + a.full_name + " (" + fmt_currency(a.balance) + ")";
@@ -617,9 +601,9 @@ on_sched_query_tooltip(GtkWidget* widget, gint x, gint y, gboolean keyboard_tip,
 static void
 populate_schedule_and_comparison(GncPluginPageRetirementPrivate* priv)
 {
-    const PlanResult& res = priv->last_result;
+    const PlanResult& res = priv->state->last_result;
     const bool use_real = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(priv->chk_real_dollars));
-    const double inf_rate = priv->last_input.inflation;
+    const double inf_rate = priv->state->last_input.inflation;
 
     for (int c = 0; c < NUM_SCHED_COLS; ++c)
     {
@@ -639,10 +623,10 @@ populate_schedule_and_comparison(GncPluginPageRetirementPrivate* priv)
         const double div = use_real ? std::pow(1.0 + inf_rate, static_cast<double>(i)) : 1.0;
 
         std::string sp_age_str = "-";
-        if (priv->last_input.has_spouse)
+        if (priv->state->last_input.has_spouse)
         {
-            int sp_age = priv->last_input.spouse_current_age + static_cast<int>(i);
-            sp_age_str = (sp_age <= priv->last_input.spouse_horizon_age)
+            int sp_age = priv->state->last_input.spouse_current_age + static_cast<int>(i);
+            sp_age_str = (sp_age <= priv->state->last_input.spouse_horizon_age)
                        ? std::to_string(sp_age)
                        : "—";
         }
@@ -700,15 +684,15 @@ populate_schedule_and_comparison(GncPluginPageRetirementPrivate* priv)
                 strategy_label(res.chosen_strategy),
                 res.chosen_strategy == WithdrawalStrategy::StandardTaxableFirst ? "Same" : "Optimized");
     add_cmp_row(_("Social Security Claim Age"),
-                std::to_string(priv->last_input.ss_claim_age),
+                std::to_string(priv->state->last_input.ss_claim_age),
                 std::to_string(res.chosen_ss_age),
-                std::to_string(res.chosen_ss_age - priv->last_input.ss_claim_age) + " yrs");
-    if (priv->last_input.has_spouse)
+                std::to_string(res.chosen_ss_age - priv->state->last_input.ss_claim_age) + " yrs");
+    if (priv->state->last_input.has_spouse)
     {
         add_cmp_row(_("Spouse SS Claim Age"),
-                    std::to_string(priv->last_input.spouse_ss_claim_age),
+                    std::to_string(priv->state->last_input.spouse_ss_claim_age),
                     std::to_string(res.chosen_spouse_ss_age),
-                    std::to_string(res.chosen_spouse_ss_age - priv->last_input.spouse_ss_claim_age) + " yrs");
+                    std::to_string(res.chosen_spouse_ss_age - priv->state->last_input.spouse_ss_claim_age) + " yrs");
     }
     add_cmp_row(_("Sustainable Spending / yr (Today $)"),
                 fmt_currency(res.baseline_spending_real),
@@ -729,7 +713,7 @@ populate_schedule_and_comparison(GncPluginPageRetirementPrivate* priv)
 
     if (priv->has_snapshot)
     {
-        const PlanResult& pa = priv->snap_result;
+        const PlanResult& pa = priv->state->snap_result;
         double d_sp = res.sustainable_spending_real - pa.sustainable_spending_real;
         double d_bq = res.final_bequest_real - pa.final_bequest_real;
         double d_tx = res.lifetime_taxes_real - pa.lifetime_taxes_real;
@@ -772,7 +756,7 @@ read_plan_input_from_ui(GncPluginPageRetirementPrivate* priv)
     in.strategy = static_cast<WithdrawalStrategy>(
         std::clamp(gtk_combo_box_get_active(GTK_COMBO_BOX(priv->combo_strategy)), 0, 5));
 
-    in.initial_balances = compute_buckets_from_accounts(priv->accounts);
+    in.initial_balances = compute_buckets_from_accounts(priv->state->accounts);
     in.target_annual_spending = gtk_spin_button_get_value(priv->spin_target_spend);
     in.target_bequest = gtk_spin_button_get_value(priv->spin_target_bequest);
     in.ss_fra_annual = gtk_spin_button_get_value(priv->spin_ss_fra);
@@ -853,7 +837,7 @@ read_plan_input_from_ui(GncPluginPageRetirementPrivate* priv)
     in.ltc_start_age = gtk_spin_button_get_value_as_int(priv->spin_ltc_age);
     in.ltc_years = gtk_spin_button_get_value_as_int(priv->spin_ltc_yrs);
     in.ltc_annual_cost_real = gtk_spin_button_get_value(priv->spin_ltc_cost);
-    in.events = priv->events;
+    in.events = priv->state->events;
     return in;
 }
 
@@ -863,9 +847,9 @@ sync_event_store(GncPluginPageRetirementPrivate* priv)
     if (!priv->event_store)
         return;
     gtk_list_store_clear(priv->event_store);
-    for (size_t i = 0; i < priv->events.size(); ++i)
+    for (size_t i = 0; i < priv->state->events.size(); ++i)
     {
-        const auto& ev = priv->events[i];
+        const auto& ev = priv->state->events[i];
         GtkTreeIter it;
         gtk_list_store_append(priv->event_store, &it);
         std::string amt_str = (ev.amount_real >= 0 ? "+" : "-") + fmt_table_dollar(std::abs(ev.amount_real));
@@ -990,7 +974,7 @@ apply_plan_input_to_ui(GncPluginPageRetirementPrivate* priv, const PlanInput& in
     gtk_spin_button_set_value(priv->spin_ltc_age, in.ltc_start_age);
     gtk_spin_button_set_value(priv->spin_ltc_yrs, in.ltc_years);
     gtk_spin_button_set_value(priv->spin_ltc_cost, in.ltc_annual_cost_real);
-    priv->events = in.events;
+    priv->state->events = in.events;
     sync_event_store(priv);
 }
 
@@ -998,8 +982,8 @@ static std::vector<std::pair<std::string, TaxBucket>>
 collect_account_overrides(const GncPluginPageRetirementPrivate* priv)
 {
     std::vector<std::pair<std::string, TaxBucket>> out;
-    out.reserve(priv->accounts.size());
-    for (const auto& a : priv->accounts)
+    out.reserve(priv->state->accounts.size());
+    for (const auto& a : priv->state->accounts)
         out.emplace_back(a.full_name, a.bucket);
     return out;
 }
@@ -1008,7 +992,7 @@ static std::vector<std::string>
 collect_excluded_accounts(const GncPluginPageRetirementPrivate* priv)
 {
     std::vector<std::string> out;
-    for (const auto& a : priv->accounts)
+    for (const auto& a : priv->state->accounts)
         if (!a.included)
             out.push_back(a.full_name);
     return out;
@@ -1018,7 +1002,7 @@ static std::vector<std::string>
 collect_spouse_owned_accounts(const GncPluginPageRetirementPrivate* priv)
 {
     std::vector<std::string> out;
-    for (const auto& a : priv->accounts)
+    for (const auto& a : priv->state->accounts)
         if (a.spouse_owned)
             out.push_back(a.full_name);
     return out;
@@ -1032,7 +1016,7 @@ apply_account_overrides_to_ui(GncPluginPageRetirementPrivate* priv,
 {
     if (overrides.empty() && excluded.empty() && spouse_owned.empty())
         return;
-    for (auto& a : priv->accounts)
+    for (auto& a : priv->state->accounts)
     {
         for (const auto& kv : overrides)
         {
@@ -1430,8 +1414,8 @@ save_state_to_book(GncPluginPageRetirementPrivate* priv, bool flush_to_disk = tr
                            gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(priv->chk_real_dollars)));
     g_key_file_set_boolean(state, STATE_GROUP_PLAN, "show_params",
                            gtk_toggle_button_get_active(priv->btn_toggle_params));
-    if (!priv->last_plan_path.empty())
-        g_key_file_set_string(state, STATE_GROUP_PLAN, "last_owlplan_path", priv->last_plan_path.c_str());
+    if (!priv->state->last_plan_path.empty())
+        g_key_file_set_string(state, STATE_GROUP_PLAN, "last_owlplan_path", priv->state->last_plan_path.c_str());
     else
         g_key_file_remove_key(state, STATE_GROUP_PLAN, "last_owlplan_path", nullptr);
 
@@ -1443,9 +1427,9 @@ save_state_to_book(GncPluginPageRetirementPrivate* priv, bool flush_to_disk = tr
     g_key_file_remove_group(state, STATE_GROUP_EXCLUDED, nullptr);
     g_key_file_remove_group(state, STATE_GROUP_EVENTS, nullptr);
     size_t excl_idx = 0;
-    for (size_t i = 0; i < priv->accounts.size(); ++i)
+    for (size_t i = 0; i < priv->state->accounts.size(); ++i)
     {
-        const auto& a = priv->accounts[i];
+        const auto& a = priv->state->accounts[i];
         char akey[32];
         std::snprintf(akey, sizeof(akey), "acct_%zu", i);
         std::string aval = std::string(a.included ? "1" : "0") + "|" + bucket_label(a.bucket) + "|"
@@ -1460,9 +1444,9 @@ save_state_to_book(GncPluginPageRetirementPrivate* priv, bool flush_to_disk = tr
             g_key_file_set_string(state, STATE_GROUP_EXCLUDED, ekey, a.full_name.c_str());
         }
     }
-    for (size_t i = 0; i < priv->events.size(); ++i)
+    for (size_t i = 0; i < priv->state->events.size(); ++i)
     {
-        const auto& ev = priv->events[i];
+        const auto& ev = priv->state->events[i];
         char key[32];
         std::snprintf(key, sizeof(key), "event_%zu", i);
         char buf[512];
@@ -1652,7 +1636,7 @@ load_state_from_book(GncPluginPageRetirementPrivate* priv)
                 std::vector<std::string> file_sp;
                 if (deserialize_plan_ini(std::string(contents, length), file_in, file_ov, &file_ex, &file_sp))
                 {
-                    priv->last_plan_path = last_path;
+                    priv->state->last_plan_path = last_path;
                     loaded_owlplan = true;
                     apply_plan_input_to_ui(priv, file_in);
                     apply_account_overrides_to_ui(priv, file_ov, file_ex, file_sp);
@@ -1758,7 +1742,7 @@ load_state_from_book(GncPluginPageRetirementPrivate* priv)
         g_strfreev(keys);
         if (!excluded.empty())
         {
-            for (auto& a : priv->accounts)
+            for (auto& a : priv->state->accounts)
             {
                 for (const auto& ex : excluded)
                 {
@@ -1827,11 +1811,11 @@ static void
 apply_planner_results_to_ui(GncPluginPageRetirementPrivate* priv, PlannerTaskPayload& payload)
 {
     const PlanInput& in = payload.input;
-    priv->last_input = in;
-    priv->last_result = std::move(payload.result);
-    priv->last_stress = payload.stress;
-    priv->last_historical = payload.historical;
-    const PlanResult& res = priv->last_result;
+    priv->state->last_input = in;
+    priv->state->last_result = std::move(payload.result);
+    priv->state->last_stress = payload.stress;
+    priv->state->last_historical = payload.historical;
+    const PlanResult& res = priv->state->last_result;
 
     if (priv->btn_run)
         gtk_widget_set_sensitive(priv->btn_run, TRUE);
@@ -2064,7 +2048,7 @@ apply_planner_results_to_ui(GncPluginPageRetirementPrivate* priv, PlannerTaskPay
 
 {
     auto* priv = static_cast<GncPluginPageRetirementPrivate*>(user_data);
-    const auto& sched = priv->last_result.schedule;
+    const auto& sched = priv->state->last_result.schedule;
 
     GtkAllocation alloc;
     gtk_widget_get_allocation(widget, &alloc);
@@ -2081,7 +2065,7 @@ apply_planner_results_to_ui(GncPluginPageRetirementPrivate* priv, PlannerTaskPay
     const ChartMode mode = static_cast<ChartMode>(
         std::clamp(gtk_combo_box_get_active(GTK_COMBO_BOX(priv->combo_chart_mode)), 0, 4));
     const bool use_real = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(priv->chk_real_dollars));
-    const double inf_rate = priv->last_input.inflation;
+    const double inf_rate = priv->state->last_input.inflation;
 
     const double pad_l = 72.0, pad_r = 20.0, pad_t = 34.0, pad_b = 36.0;
     const double plot_w = w - pad_l - pad_r;
@@ -2089,7 +2073,7 @@ apply_planner_results_to_ui(GncPluginPageRetirementPrivate* priv, PlannerTaskPay
     if (plot_w <= 10 || plot_h <= 10)
         return FALSE;
 
-    const auto& mc = priv->last_result.monte_carlo;
+    const auto& mc = priv->state->last_result.monte_carlo;
     auto bar_total_for = [&](size_t i) -> double {
         const auto& yp = sched[i];
         double div = use_real ? std::pow(1.0 + inf_rate, static_cast<double>(i)) : 1.0;
@@ -2368,9 +2352,9 @@ apply_planner_results_to_ui(GncPluginPageRetirementPrivate* priv, PlannerTaskPay
 
         std::vector<std::string> lines;
         char hdr[96];
-        if (priv->last_input.has_spouse)
+        if (priv->state->last_input.has_spouse)
             std::snprintf(hdr, sizeof(hdr), "%d (Age %d / Sp %d)",
-                          yp.year, yp.age, priv->last_input.spouse_current_age + static_cast<int>(hi));
+                          yp.year, yp.age, priv->state->last_input.spouse_current_age + static_cast<int>(hi));
         else
             std::snprintf(hdr, sizeof(hdr), "%d (Age %d)", yp.year, yp.age);
         lines.emplace_back(hdr);
@@ -2473,7 +2457,7 @@ static gboolean
 on_chart_motion(GtkWidget* widget, GdkEventMotion* event, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageRetirementPrivate*>(user_data);
-    const auto& sched = priv->last_result.schedule;
+    const auto& sched = priv->state->last_result.schedule;
     if (sched.empty())
         return FALSE;
 
@@ -2531,12 +2515,12 @@ on_refresh_accounts_clicked(GtkButton*, gpointer user_data)
     auto* priv = static_cast<GncPluginPageRetirementPrivate*>(user_data);
     struct SavedAcct { std::string name; TaxBucket bucket; bool included; bool spouse_owned; };
     std::vector<SavedAcct> saved;
-    saved.reserve(priv->accounts.size());
-    for (const auto& a : priv->accounts)
+    saved.reserve(priv->state->accounts.size());
+    for (const auto& a : priv->state->accounts)
         saved.push_back({a.full_name, a.bucket, a.included, a.spouse_owned});
 
     refresh_accounts_from_book(priv);
-    for (auto& a : priv->accounts)
+    for (auto& a : priv->state->accounts)
     {
         for (const auto& s : saved)
         {
@@ -2818,8 +2802,8 @@ static void
 on_pin_snapshot_clicked(GtkWidget*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageRetirementPrivate*>(user_data);
-    priv->snap_input = priv->last_input;
-    priv->snap_result = priv->last_result;
+    priv->state->snap_input = priv->state->last_input;
+    priv->state->snap_result = priv->state->last_result;
     priv->has_snapshot = true;
     populate_schedule_and_comparison(priv);
 }
@@ -2935,18 +2919,8 @@ set_ai_response_text(GncPluginPageRetirementPrivate* priv, const std::string& te
 }
 
 static void
-ensure_soup_session(GncPluginPageRetirementPrivate* priv)
-{
-    if (!priv->soup_session)
-    {
-        priv->soup_session = soup_session_new();
-        soup_session_set_timeout(priv->soup_session, 600);
-        soup_session_set_idle_timeout(priv->soup_session, 600);
-    }
-}
-
-static void
 populate_ai_model_list(GncPluginPageRetirementPrivate* priv,
+
                        const std::vector<std::string>& models,
                        const char* preferred)
 {
@@ -2978,141 +2952,71 @@ on_ai_provider_changed(GtkComboBox*, gpointer user_data)
     save_ai_settings(priv, false);
 }
 
-struct AiCallCtx
+static gnc::owl::AiEndpointConfig
+read_ai_endpoint_config(GncPluginPageRetirementPrivate* priv)
 {
-    GWeakRef page_ref{};
-    AiProvider provider = AiProvider::Ollama;
-
-    AiCallCtx(GncPluginPageRetirement* page, AiProvider p) : provider(p)
+    gnc::owl::AiEndpointConfig cfg;
+    int p_idx = std::clamp(gtk_combo_box_get_active(GTK_COMBO_BOX(priv->combo_ai_provider)), 0, 2);
+    cfg.provider = static_cast<AiProvider>(p_idx);
+    cfg.base_url = priv->entry_ai_endpoint ? gtk_entry_get_text(priv->entry_ai_endpoint) : "";
+    cfg.model = priv->entry_ai_model ? gtk_entry_get_text(priv->entry_ai_model) : "";
+    cfg.api_key = priv->entry_ai_key ? gtk_entry_get_text(priv->entry_ai_key) : "";
+    if (cfg.api_key.empty())
     {
-        g_weak_ref_init(&page_ref, page);
+        const char* env_var = (cfg.provider == AiProvider::Gemini)
+            ? g_getenv("GEMINI_API_KEY")
+            : g_getenv("OPENAI_API_KEY");
+        if (env_var)
+            cfg.api_key = env_var;
     }
-    ~AiCallCtx()
+    if (priv->spin_ai_max_tokens)
+        cfg.request_cfg.max_tokens = static_cast<int>(gtk_spin_button_get_value(priv->spin_ai_max_tokens));
+    if (cfg.provider == AiProvider::Gemini && priv->combo_ai_thinking)
     {
-        g_weak_ref_clear(&page_ref);
+        static const int kBudgets[] = { -1, 0, 1024, 8192, 24576 };
+        int ti = std::clamp(gtk_combo_box_get_active(GTK_COMBO_BOX(priv->combo_ai_thinking)), 0, 4);
+        cfg.request_cfg.thinking_budget = kBudgets[ti];
     }
-    AiCallCtx(const AiCallCtx&) = delete;
-    AiCallCtx& operator=(const AiCallCtx&) = delete;
-};
-
-static void
-on_ai_models_finished(GObject* source, GAsyncResult* res, gpointer user_data)
-{
-    std::unique_ptr<AiCallCtx> ctx(static_cast<AiCallCtx*>(user_data));
-    GError* err = nullptr;
-    GBytes* bytes = soup_session_send_and_read_finish(SOUP_SESSION(source), res, &err);
-
-    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
-    if (!page_obj)
-    {
-        if (bytes) g_bytes_unref(bytes);
-        if (err) g_error_free(err);
-        return;
-    }
-    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
-    auto* priv = GNC_PLUGIN_PAGE_RETIREMENT_GET_PRIVATE(GNC_PLUGIN_PAGE_RETIREMENT(page_obj));
-    if (!priv || !priv->root_widget)
-    {
-        if (bytes) g_bytes_unref(bytes);
-        if (err) g_error_free(err);
-        return;
-    }
-
-
-    if (!bytes)
-    {
-        std::string msg = std::string("Model list failed: ") + (err ? err->message : "Unknown error");
-        if (err) g_error_free(err);
-        if (priv->lbl_ai_status)
-            gtk_label_set_text(priv->lbl_ai_status, msg.c_str());
-        return;
-    }
-
-    gsize len = 0;
-    const char* raw = static_cast<const char*>(g_bytes_get_data(bytes, &len));
-    std::string resp_str(raw ? raw : "", len);
-    g_bytes_unref(bytes);
-
-    auto models = extract_ai_models_list(ctx->provider, resp_str);
-    if (models.empty())
-    {
-        if (priv->lbl_ai_status)
-            gtk_label_set_text(priv->lbl_ai_status, _("No models returned by provider."));
-        return;
-    }
-
-    populate_ai_model_list(priv, models);
-    save_ai_settings(priv, false);
-    if (priv->lbl_ai_status)
-    {
-        std::string st = "Loaded " + std::to_string(models.size()) + " models.";
-        gtk_label_set_text(priv->lbl_ai_status, st.c_str());
-    }
+    return cfg;
 }
 
 static void
 on_ai_refresh_models_clicked(GtkButton*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageRetirementPrivate*>(user_data);
-    ensure_soup_session(priv);
-
-    int p_idx = std::clamp(gtk_combo_box_get_active(GTK_COMBO_BOX(priv->combo_ai_provider)), 0, 2);
-    auto provider = static_cast<AiProvider>(p_idx);
-    std::string endpoint = gtk_entry_get_text(priv->entry_ai_endpoint);
-    std::string api_key = gtk_entry_get_text(priv->entry_ai_key);
-    if (api_key.empty())
-    {
-        const char* env_var = (provider == AiProvider::Gemini) ? g_getenv("GEMINI_API_KEY") : g_getenv("OPENAI_API_KEY");
-        if (env_var) api_key = env_var;
-    }
-
-    std::string url;
-    if (provider == AiProvider::Ollama)
-    {
-        size_t pos = endpoint.find("/api/");
-        url = (pos != std::string::npos) ? (endpoint.substr(0, pos) + "/api/tags") : (endpoint + "/api/tags");
-    }
-    else if (provider == AiProvider::Gemini)
-    {
-        url = endpoint;
-        if (!url.empty() && url.back() == '/') url.pop_back();
-        url += "/models";
-    }
-    else
-    {
-        size_t pos = endpoint.find("/chat/completions");
-        url = (pos != std::string::npos) ? (endpoint.substr(0, pos) + "/models") : (endpoint + "/models");
-    }
-
-    SoupMessage* msg = soup_message_new("GET", url.c_str());
-    if (!msg)
-    {
-        if (priv->lbl_ai_status)
-            gtk_label_set_text(priv->lbl_ai_status, _("Invalid endpoint URL."));
+    if (!priv || !priv->state)
         return;
-    }
-    if (provider == AiProvider::Gemini && !api_key.empty())
-        soup_message_headers_append(soup_message_get_request_headers(msg), "x-goog-api-key", api_key.c_str());
-    else if (provider == AiProvider::OpenAICompatible && !api_key.empty())
-    {
-        std::string auth = "Bearer " + api_key;
-        soup_message_headers_append(soup_message_get_request_headers(msg), "Authorization", auth.c_str());
-    }
 
+    auto cfg = read_ai_endpoint_config(priv);
     if (priv->lbl_ai_status)
         gtk_label_set_text(priv->lbl_ai_status, _("Fetching models..."));
 
-    if (priv->ai_models_cancel)
-    {
-        g_cancellable_cancel(priv->ai_models_cancel);
-        g_object_unref(priv->ai_models_cancel);
-    }
-    priv->ai_models_cancel = g_cancellable_new();
-    auto* ctx = new AiCallCtx(priv->owner_page, provider);
-    soup_session_send_and_read_async(priv->soup_session, msg, G_PRIORITY_DEFAULT, priv->ai_models_cancel,
-                                     on_ai_models_finished, ctx);
-
-    g_object_unref(msg);
+    priv->state->ai_client.fetch_models(
+        cfg,
+        [priv](std::vector<std::string> models, std::string error) {
+            if (!priv->root_widget)
+                return;
+            if (!error.empty())
+            {
+                std::string msg = "Model list failed: " + error;
+                if (priv->lbl_ai_status)
+                    gtk_label_set_text(priv->lbl_ai_status, msg.c_str());
+                return;
+            }
+            if (models.empty())
+            {
+                if (priv->lbl_ai_status)
+                    gtk_label_set_text(priv->lbl_ai_status, _("No models returned by provider."));
+                return;
+            }
+            populate_ai_model_list(priv, models);
+            save_ai_settings(priv, false);
+            if (priv->lbl_ai_status)
+            {
+                std::string st = "Loaded " + std::to_string(models.size()) + " models.";
+                gtk_label_set_text(priv->lbl_ai_status, st.c_str());
+            }
+        });
 }
 
 static void
@@ -3127,337 +3031,31 @@ append_ai_response_text(GncPluginPageRetirementPrivate* priv, const std::string&
     gtk_text_view_scroll_to_iter(priv->tv_ai_response, &end_it, 0.0, FALSE, 0.0, 1.0);
 }
 
-struct AiStreamCtx
-{
-    GWeakRef page_ref{};
-    AiProvider provider = AiProvider::Ollama;
-    GInputStream* stream = nullptr;
-    std::string line_buf;
-    std::string full_reply;
-    std::string user_question;
-    bool cleared_thinking = false;
-
-    AiStreamCtx(GncPluginPageRetirement* page, AiProvider p) : provider(p)
-    {
-        g_weak_ref_init(&page_ref, page);
-    }
-    ~AiStreamCtx()
-    {
-        g_weak_ref_clear(&page_ref);
-    }
-    AiStreamCtx(const AiStreamCtx&) = delete;
-    AiStreamCtx& operator=(const AiStreamCtx&) = delete;
-};
-
-static void
-finish_ai_stream(std::unique_ptr<AiStreamCtx> ctx, const char* err_msg = nullptr)
-{
-    if (ctx->stream)
-    {
-        g_object_unref(ctx->stream);
-        ctx->stream = nullptr;
-    }
-    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
-    if (!page_obj)
-        return;
-    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
-    auto* priv = GNC_PLUGIN_PAGE_RETIREMENT_GET_PRIVATE(GNC_PLUGIN_PAGE_RETIREMENT(page_obj));
-    if (!priv || !priv->root_widget)
-        return;
-
-
-    if (priv->btn_ai_stop)
-        gtk_widget_set_sensitive(priv->btn_ai_stop, FALSE);
-
-    if (err_msg)
-    {
-        if (!ctx->cleared_thinking)
-            set_ai_response_text(priv, err_msg);
-        else
-            append_ai_response_text(priv, std::string("\n[") + err_msg + "]");
-        if (priv->lbl_ai_status)
-            gtk_label_set_text(priv->lbl_ai_status, _("Error or cancelled."));
-        return;
-    }
-
-    if (!ctx->line_buf.empty())
-    {
-        std::string tok = extract_ai_stream_line(ctx->provider, ctx->line_buf);
-        if (!tok.empty())
-        {
-            if (!ctx->cleared_thinking) { set_ai_response_text(priv, ""); ctx->cleared_thinking = true; }
-            ctx->full_reply += tok;
-            append_ai_response_text(priv, tok);
-        }
-        else if (ctx->full_reply.empty())
-        {
-            std::string fallback = extract_ai_response_text(ctx->provider, ctx->line_buf);
-            set_ai_response_text(priv, fallback);
-            ctx->full_reply = fallback;
-        }
-    }
-
-    if (!ctx->full_reply.empty() && !ctx->user_question.empty())
-    {
-        std::string short_rep = ctx->full_reply.size() > 600
-                              ? ctx->full_reply.substr(0, 600) + "..."
-                              : ctx->full_reply;
-        priv->ai_chat_history.emplace_back(ctx->user_question, std::move(short_rep));
-        if (priv->ai_chat_history.size() > 4)
-            priv->ai_chat_history.erase(priv->ai_chat_history.begin());
-    }
-
-    PlanInput suggested = priv->last_input;
-    std::vector<std::string> changes;
-    if (parse_ai_whatif_json(ctx->full_reply, suggested, changes) && !changes.empty())
-    {
-        priv->ai_suggested_input = suggested;
-        priv->has_ai_suggestion = true;
-        std::string summary;
-        for (size_t i = 0; i < changes.size(); ++i)
-        {
-            if (i > 0) summary += "  •  ";
-            summary += changes[i];
-        }
-        if (priv->lbl_ai_diff)
-        {
-            gchar* esc = g_markup_escape_text(summary.c_str(), -1);
-            std::string mk = std::string("<b>Proposed What-If Changes:</b>  ") + (esc ? esc : "");
-            g_free(esc);
-            gtk_label_set_markup(priv->lbl_ai_diff, mk.c_str());
-        }
-        if (priv->lbl_ai_status)
-            gtk_label_set_text(priv->lbl_ai_status, _("What-If changes ready — review diff above and click Apply."));
-        if (priv->btn_ai_apply)
-            gtk_widget_set_sensitive(priv->btn_ai_apply, TRUE);
-    }
-    else
-    {
-        priv->has_ai_suggestion = false;
-        if (priv->lbl_ai_diff)
-            gtk_label_set_text(priv->lbl_ai_diff, "");
-        if (priv->lbl_ai_status)
-            gtk_label_set_text(priv->lbl_ai_status, _("Done."));
-        if (priv->btn_ai_apply)
-            gtk_widget_set_sensitive(priv->btn_ai_apply, FALSE);
-    }
-}
-
-static void
-on_ai_stream_read(GObject* source, GAsyncResult* res, gpointer user_data)
-{
-    std::unique_ptr<AiStreamCtx> ctx(static_cast<AiStreamCtx*>(user_data));
-    GError* err = nullptr;
-    GBytes* bytes = g_input_stream_read_bytes_finish(G_INPUT_STREAM(source), res, &err);
-
-    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
-    if (!page_obj)
-    {
-        if (ctx->stream) { g_object_unref(ctx->stream); ctx->stream = nullptr; }
-        if (bytes) g_bytes_unref(bytes);
-        if (err) g_error_free(err);
-        return;
-    }
-    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
-    auto* priv = GNC_PLUGIN_PAGE_RETIREMENT_GET_PRIVATE(GNC_PLUGIN_PAGE_RETIREMENT(page_obj));
-    if (!priv || !priv->root_widget)
-    {
-        if (ctx->stream) { g_object_unref(ctx->stream); ctx->stream = nullptr; }
-        if (bytes) g_bytes_unref(bytes);
-        if (err) g_error_free(err);
-        return;
-    }
-
-
-    if (!bytes)
-    {
-        std::string msg = std::string("Stream failed: ") + (err ? err->message : "Unknown error");
-        if (err) g_error_free(err);
-        finish_ai_stream(std::move(ctx), msg.c_str());
-        return;
-    }
-
-    gsize len = 0;
-    const char* raw = static_cast<const char*>(g_bytes_get_data(bytes, &len));
-    if (len == 0)
-    {
-        g_bytes_unref(bytes);
-        finish_ai_stream(std::move(ctx));
-        return;
-    }
-
-    ctx->line_buf.append(raw, len);
-    g_bytes_unref(bytes);
-
-    size_t nl = 0;
-    while ((nl = ctx->line_buf.find('\n')) != std::string::npos)
-    {
-        std::string line = ctx->line_buf.substr(0, nl);
-        ctx->line_buf.erase(0, nl + 1);
-        std::string tok = extract_ai_stream_line(ctx->provider, line);
-        if (!tok.empty())
-        {
-            if (!ctx->cleared_thinking)
-            {
-                set_ai_response_text(priv, "");
-                ctx->cleared_thinking = true;
-                if (priv->lbl_ai_status)
-                    gtk_label_set_text(priv->lbl_ai_status, _("Streaming response..."));
-            }
-            ctx->full_reply += tok;
-            append_ai_response_text(priv, tok);
-        }
-    }
-
-    GInputStream* stream = ctx->stream;
-    g_input_stream_read_bytes_async(stream, 4096, G_PRIORITY_DEFAULT,
-                                    priv->ai_cancel, on_ai_stream_read, ctx.release());
-}
-
-static void
-on_ai_gemini_finished(GObject* source, GAsyncResult* res, gpointer user_data)
-{
-    std::unique_ptr<AiStreamCtx> ctx(static_cast<AiStreamCtx*>(user_data));
-    GError* err = nullptr;
-    GBytes* bytes = soup_session_send_and_read_finish(SOUP_SESSION(source), res, &err);
-
-    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
-    if (!page_obj)
-    {
-        if (bytes) g_bytes_unref(bytes);
-        if (err) g_error_free(err);
-        return;
-    }
-    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
-    auto* priv = GNC_PLUGIN_PAGE_RETIREMENT_GET_PRIVATE(GNC_PLUGIN_PAGE_RETIREMENT(page_obj));
-    if (!priv || !priv->root_widget)
-    {
-        if (bytes) g_bytes_unref(bytes);
-        if (err) g_error_free(err);
-        return;
-    }
-
-
-    if (priv->btn_ai_stop)
-        gtk_widget_set_sensitive(priv->btn_ai_stop, FALSE);
-
-    if (!bytes)
-    {
-        std::string msg = std::string("Request failed: ") + (err ? err->message : "Unknown network error");
-        if (err) g_error_free(err);
-        set_ai_response_text(priv, msg);
-        if (priv->lbl_ai_status)
-            gtk_label_set_text(priv->lbl_ai_status, _("Error contacting Gemini API."));
-        return;
-    }
-
-    gsize len = 0;
-    const char* raw = static_cast<const char*>(g_bytes_get_data(bytes, &len));
-    std::string resp_str(raw ? raw : "", len);
-    g_bytes_unref(bytes);
-
-    std::string reply = extract_ai_response_text(ctx->provider, resp_str);
-    ctx->cleared_thinking = true;
-    ctx->full_reply = reply;
-    set_ai_response_text(priv, reply);
-    finish_ai_stream(std::move(ctx));
-}
-
-static void
-on_ai_send_opened(GObject* source, GAsyncResult* res, gpointer user_data)
-{
-    std::unique_ptr<AiStreamCtx> ctx(static_cast<AiStreamCtx*>(user_data));
-    GError* err = nullptr;
-    GInputStream* in_stream = soup_session_send_finish(SOUP_SESSION(source), res, &err);
-
-    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
-    if (!page_obj)
-    {
-        if (in_stream) g_object_unref(in_stream);
-        if (err) g_error_free(err);
-        return;
-    }
-    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
-    auto* priv = GNC_PLUGIN_PAGE_RETIREMENT_GET_PRIVATE(GNC_PLUGIN_PAGE_RETIREMENT(page_obj));
-    if (!priv || !priv->root_widget)
-    {
-        if (in_stream) g_object_unref(in_stream);
-        if (err) g_error_free(err);
-        return;
-    }
-
-
-    if (!in_stream)
-    {
-        std::string msg = std::string("Request failed: ") + (err ? err->message : "Unknown network error");
-        if (err) g_error_free(err);
-        finish_ai_stream(std::move(ctx), msg.c_str());
-        return;
-    }
-
-    SoupMessage* sent_msg = soup_session_get_async_result_message(SOUP_SESSION(source), res);
-    guint status = sent_msg ? soup_message_get_status(sent_msg) : 200;
-    if (status == 404 && ctx->provider == AiProvider::Ollama)
-    {
-        g_object_unref(in_stream);
-        finish_ai_stream(std::move(ctx),
-                         "Model not found on Ollama (HTTP 404). Click 'Refresh Models' to pick an installed model.");
-        return;
-    }
-
-    ctx->stream = in_stream;
-    g_input_stream_read_bytes_async(in_stream, 4096, G_PRIORITY_DEFAULT,
-                                    priv->ai_cancel, on_ai_stream_read, ctx.release());
-}
-
 static void
 on_ai_stop_clicked(GtkButton*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageRetirementPrivate*>(user_data);
-    if (priv->ai_cancel)
-        g_cancellable_cancel(priv->ai_cancel);
+    if (!priv || !priv->state)
+        return;
+    priv->state->ai_client.cancel_stream();
+    if (priv->btn_ai_stop)
+        gtk_widget_set_sensitive(priv->btn_ai_stop, FALSE);
+    if (priv->lbl_ai_status)
+        gtk_label_set_text(priv->lbl_ai_status, _("Stopped."));
 }
 
 static void
 send_ai_prompt(GncPluginPageRetirementPrivate* priv, const std::string& user_question)
 {
+    if (!priv || !priv->state)
+        return;
     save_ai_settings(priv, true);
-    ensure_soup_session(priv);
-    if (priv->ai_cancel)
-    {
-        g_cancellable_cancel(priv->ai_cancel);
-        g_object_unref(priv->ai_cancel);
-    }
-    priv->ai_cancel = g_cancellable_new();
 
-    int p_idx = std::clamp(gtk_combo_box_get_active(GTK_COMBO_BOX(priv->combo_ai_provider)), 0, 2);
-    auto provider = static_cast<AiProvider>(p_idx);
-    std::string endpoint = gtk_entry_get_text(priv->entry_ai_endpoint);
-    std::string model = gtk_entry_get_text(priv->entry_ai_model);
-    std::string api_key = gtk_entry_get_text(priv->entry_ai_key);
-    if (api_key.empty())
-    {
-        const char* env_var = (provider == AiProvider::Gemini) ? g_getenv("GEMINI_API_KEY") : g_getenv("OPENAI_API_KEY");
-        if (env_var) api_key = env_var;
-    }
-
-    if (provider != AiProvider::Ollama && api_key.empty())
+    auto cfg = read_ai_endpoint_config(priv);
+    if (cfg.provider != AiProvider::Ollama && cfg.api_key.empty())
     {
         set_ai_response_text(priv, "Please enter an API key (or set GEMINI_API_KEY / OPENAI_API_KEY), or switch Provider to Local Ollama (Offline).");
         return;
-    }
-
-    std::string url = endpoint;
-    if (provider == AiProvider::Ollama)
-    {
-        size_t gp = url.find("/api/generate");
-        if (gp != std::string::npos)
-            url.replace(gp, 13, "/api/chat");
-    }
-    else if (provider == AiProvider::Gemini && endpoint.find(":generateContent") == std::string::npos)
-    {
-        if (!url.empty() && url.back() == '/') url.pop_back();
-        url += "/models/" + model + ":generateContent";
     }
 
     std::string sys_prompt;
@@ -3475,53 +3073,15 @@ send_ai_prompt(GncPluginPageRetirementPrivate* priv, const std::string& user_que
     }
     if (sys_prompt.empty())
         sys_prompt = ai_preset_text(0);
-    std::string full_prompt = build_ai_plan_summary(priv->last_input, priv->last_result);
-    if (!priv->ai_chat_history.empty())
+
+    std::string full_prompt = build_ai_plan_summary(priv->state->last_input, priv->state->last_result);
+    if (!priv->state->ai_chat_history.empty())
     {
         full_prompt += "\nRecent Conversation:\n";
-        for (const auto& [hq, ha] : priv->ai_chat_history)
+        for (const auto& [hq, ha] : priv->state->ai_chat_history)
             full_prompt += "User: " + hq + "\nAssistant: " + ha + "\n";
     }
     full_prompt += "\nCurrent Question: " + user_question;
-    const bool use_stream = (provider != AiProvider::Gemini);
-
-    // Build AiConfig from UI widgets
-    AiConfig ai_cfg;
-    if (priv->spin_ai_max_tokens)
-        ai_cfg.max_tokens = static_cast<int>(gtk_spin_button_get_value(priv->spin_ai_max_tokens));
-    // Thinking budget (Gemini only): map combo index → token budget
-    // Index 0 = "Auto (model default)" → -1 (omit thinkingConfig)
-    // Index 1 = "Disabled (fastest)"   → 0
-    // Index 2 = "Low  (1 024)"         → 1024
-    // Index 3 = "Medium (8 192)"       → 8192
-    // Index 4 = "High (24 576)"        → 24576
-    if (provider == AiProvider::Gemini && priv->combo_ai_thinking)
-    {
-        static const int kBudgets[] = { -1, 0, 1024, 8192, 24576 };
-        int ti = std::clamp(gtk_combo_box_get_active(GTK_COMBO_BOX(priv->combo_ai_thinking)), 0, 4);
-        ai_cfg.thinking_budget = kBudgets[ti];
-    }
-
-    std::string body = build_ai_request_json(provider, model, sys_prompt, full_prompt, use_stream, ai_cfg);
-
-    SoupMessage* msg = soup_message_new("POST", url.c_str());
-    if (!msg)
-    {
-        set_ai_response_text(priv, "Invalid endpoint URL: " + url);
-        return;
-    }
-
-    if (provider == AiProvider::Gemini)
-        soup_message_headers_append(soup_message_get_request_headers(msg), "x-goog-api-key", api_key.c_str());
-    else if (provider == AiProvider::OpenAICompatible && !api_key.empty())
-    {
-        std::string auth = "Bearer " + api_key;
-        soup_message_headers_append(soup_message_get_request_headers(msg), "Authorization", auth.c_str());
-    }
-
-    GBytes* req_bytes = g_bytes_new(body.data(), body.size());
-    soup_message_set_request_body_from_bytes(msg, "application/json", req_bytes);
-    g_bytes_unref(req_bytes);
 
     priv->has_ai_suggestion = false;
     if (priv->lbl_ai_diff)
@@ -3531,19 +3091,97 @@ send_ai_prompt(GncPluginPageRetirementPrivate* priv, const std::string& user_que
     if (priv->btn_ai_stop)
         gtk_widget_set_sensitive(priv->btn_ai_stop, TRUE);
     if (priv->lbl_ai_status)
-        gtk_label_set_text(priv->lbl_ai_status, use_stream ? _("Connecting / loading model...") : _("Contacting Gemini..."));
-    set_ai_response_text(priv, use_stream ? "Thinking (streaming tokens)..." : "Thinking...");
+        gtk_label_set_text(priv->lbl_ai_status, _("Connecting / loading model..."));
+    set_ai_response_text(priv, "Thinking (streaming tokens)...");
 
-    auto* ctx = new AiStreamCtx(priv->owner_page, provider);
-    ctx->user_question = user_question;
+    struct StreamState
+    {
+        std::string full_reply;
+        std::string user_question;
+        bool cleared_thinking = false;
+    };
+    auto st = std::make_shared<StreamState>();
+    st->user_question = user_question;
 
-    if (use_stream)
-        soup_session_send_async(priv->soup_session, msg, G_PRIORITY_DEFAULT, priv->ai_cancel,
-                                on_ai_send_opened, ctx);
-    else
-        soup_session_send_and_read_async(priv->soup_session, msg, G_PRIORITY_DEFAULT, priv->ai_cancel,
-                                         on_ai_gemini_finished, ctx);
-    g_object_unref(msg);
+    gnc::owl::AiStreamCallbacks cbs;
+    cbs.on_token = [priv, st](const std::string& tok) {
+        if (!priv->root_widget)
+            return;
+        if (!st->cleared_thinking)
+        {
+            set_ai_response_text(priv, "");
+            st->cleared_thinking = true;
+            if (priv->lbl_ai_status)
+                gtk_label_set_text(priv->lbl_ai_status, _("Streaming response..."));
+        }
+        st->full_reply += tok;
+        append_ai_response_text(priv, tok);
+    };
+    cbs.on_error = [priv, st](const std::string& err_msg) {
+        if (!priv->root_widget)
+            return;
+        if (priv->btn_ai_stop)
+            gtk_widget_set_sensitive(priv->btn_ai_stop, FALSE);
+        if (!st->cleared_thinking)
+            set_ai_response_text(priv, err_msg);
+        else
+            append_ai_response_text(priv, "\n[" + err_msg + "]");
+        if (priv->lbl_ai_status)
+            gtk_label_set_text(priv->lbl_ai_status, _("Error or cancelled."));
+    };
+    cbs.on_done = [priv, st]() {
+        if (!priv->root_widget || !priv->state)
+            return;
+        if (priv->btn_ai_stop)
+            gtk_widget_set_sensitive(priv->btn_ai_stop, FALSE);
+
+        if (!st->full_reply.empty() && !st->user_question.empty())
+        {
+            std::string short_rep = st->full_reply.size() > 600
+                ? st->full_reply.substr(0, 600) + "..."
+                : st->full_reply;
+            priv->state->ai_chat_history.emplace_back(st->user_question, std::move(short_rep));
+            if (priv->state->ai_chat_history.size() > 4)
+                priv->state->ai_chat_history.erase(priv->state->ai_chat_history.begin());
+        }
+
+        PlanInput suggested = priv->state->last_input;
+        std::vector<std::string> changes;
+        if (parse_ai_whatif_json(st->full_reply, suggested, changes) && !changes.empty())
+        {
+            priv->state->ai_suggested_input = suggested;
+            priv->has_ai_suggestion = true;
+            std::string summary;
+            for (size_t i = 0; i < changes.size(); ++i)
+            {
+                if (i > 0) summary += " • ";
+                summary += changes[i];
+            }
+            if (priv->lbl_ai_diff)
+            {
+                gchar* esc = g_markup_escape_text(summary.c_str(), -1);
+                std::string mk = std::string("<b>Proposed What-If Changes:</b> ") + (esc ? esc : "");
+                g_free(esc);
+                gtk_label_set_markup(priv->lbl_ai_diff, mk.c_str());
+            }
+            if (priv->lbl_ai_status)
+                gtk_label_set_text(priv->lbl_ai_status, _("What-If changes ready — review diff above and click Apply."));
+            if (priv->btn_ai_apply)
+                gtk_widget_set_sensitive(priv->btn_ai_apply, TRUE);
+        }
+        else
+        {
+            priv->has_ai_suggestion = false;
+            if (priv->lbl_ai_diff)
+                gtk_label_set_text(priv->lbl_ai_diff, "");
+            if (priv->lbl_ai_status)
+                gtk_label_set_text(priv->lbl_ai_status, _("Done."));
+            if (priv->btn_ai_apply)
+                gtk_widget_set_sensitive(priv->btn_ai_apply, FALSE);
+        }
+    };
+
+    priv->state->ai_client.start_stream(cfg, sys_prompt, full_prompt, std::move(cbs));
 }
 
 static void
@@ -3567,7 +3205,7 @@ static void
 on_ai_copy_summary_clicked(GtkButton*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageRetirementPrivate*>(user_data);
-    std::string summary = build_ai_plan_summary(priv->last_input, priv->last_result);
+    std::string summary = build_ai_plan_summary(priv->state->last_input, priv->state->last_result);
     GtkClipboard* cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
     gtk_clipboard_set_text(cb, summary.c_str(), -1);
     if (priv->lbl_ai_status)
@@ -3578,7 +3216,7 @@ static void
 on_ai_clear_clicked(GtkButton*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageRetirementPrivate*>(user_data);
-    priv->ai_chat_history.clear();
+    priv->state->ai_chat_history.clear();
     priv->has_ai_suggestion = false;
     if (priv->btn_ai_apply) gtk_widget_set_sensitive(priv->btn_ai_apply, FALSE);
     if (priv->lbl_ai_diff) gtk_label_set_text(priv->lbl_ai_diff, "");
@@ -3592,7 +3230,7 @@ on_ai_apply_clicked(GtkButton*, gpointer user_data)
     auto* priv = static_cast<GncPluginPageRetirementPrivate*>(user_data);
     if (!priv->has_ai_suggestion)
         return;
-    apply_plan_input_to_ui(priv, priv->ai_suggested_input);
+    apply_plan_input_to_ui(priv, priv->state->ai_suggested_input);
     save_state_to_book(priv);
     run_planner(priv);
     priv->has_ai_suggestion = false;
@@ -3624,7 +3262,7 @@ on_export_csv_clicked(GtkWidget*, gpointer user_data)
     {
         gchar* filename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
         const bool use_real = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(priv->chk_real_dollars));
-        std::string csv = export_schedule_csv(priv->last_input, priv->last_result, use_real);
+        std::string csv = export_schedule_csv(priv->state->last_input, priv->state->last_result, use_real);
         GError* err = nullptr;
         if (!g_file_set_contents(filename, csv.c_str(), static_cast<gssize>(csv.size()), &err))
         {
@@ -3657,8 +3295,8 @@ on_export_html_clicked(GtkWidget*, gpointer user_data)
     if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT)
     {
         gchar* filename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
-        std::string html = export_report_html(priv->last_input, priv->last_result,
-                                              &priv->last_stress, &priv->last_historical);
+        std::string html = export_report_html(priv->state->last_input, priv->state->last_result,
+                                              &priv->state->last_stress, &priv->state->last_historical);
 
         GError* err = nullptr;
         if (!g_file_set_contents(filename, html.c_str(), static_cast<gssize>(html.size()), &err))
@@ -3682,8 +3320,8 @@ on_save_plan_clicked(GtkWidget*, gpointer user_data)
         _("_Cancel"), GTK_RESPONSE_CANCEL,
         _("_Save"), GTK_RESPONSE_ACCEPT, nullptr);
     gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dlg), TRUE);
-    if (!priv->last_plan_path.empty())
-        gtk_file_chooser_set_filename(GTK_FILE_CHOOSER(dlg), priv->last_plan_path.c_str());
+    if (!priv->state->last_plan_path.empty())
+        gtk_file_chooser_set_filename(GTK_FILE_CHOOSER(dlg), priv->state->last_plan_path.c_str());
     else
         gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dlg), "retirement-plan.owlplan");
 
@@ -3709,7 +3347,7 @@ on_save_plan_clicked(GtkWidget*, gpointer user_data)
         }
         else
         {
-            priv->last_plan_path = filename;
+            priv->state->last_plan_path = filename;
             save_state_to_book(priv);
         }
         g_free(filename);
@@ -3748,7 +3386,7 @@ on_load_plan_clicked(GtkWidget*, gpointer user_data)
             std::vector<std::string> spouse_owned;
             if (deserialize_plan_ini(std::string(contents, length), loaded, overrides, &excluded, &spouse_owned))
             {
-                priv->last_plan_path = filename;
+                priv->state->last_plan_path = filename;
                 apply_plan_input_to_ui(priv, loaded);
                 apply_account_overrides_to_ui(priv, overrides, excluded, spouse_owned);
                 save_state_to_book(priv);
@@ -3820,7 +3458,7 @@ on_add_event_clicked(GtkButton*, gpointer user_data)
         ev.age = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(sp_age));
         ev.amount_real = gtk_spin_button_get_value(GTK_SPIN_BUTTON(sp_amt));
         ev.bucket = static_cast<TaxBucket>(std::clamp(gtk_combo_box_get_active(GTK_COMBO_BOX(cb_bkt)), 0, 3));
-        priv->events.push_back(std::move(ev));
+        priv->state->events.push_back(std::move(ev));
         sync_event_store(priv);
         run_planner(priv);
     }
@@ -3840,9 +3478,9 @@ on_remove_event_clicked(GtkButton*, gpointer user_data)
     {
         gint idx = -1;
         gtk_tree_model_get(model, &iter, 4, &idx, -1);
-        if (idx >= 0 && idx < static_cast<int>(priv->events.size()))
+        if (idx >= 0 && idx < static_cast<int>(priv->state->events.size()))
         {
-            priv->events.erase(priv->events.begin() + idx);
+            priv->state->events.erase(priv->state->events.begin() + idx);
             sync_event_store(priv);
             run_planner(priv);
         }
@@ -3964,9 +3602,9 @@ on_account_include_toggled(GtkCellRendererToggle*, gchar* path_str, gpointer use
         int orig_idx = -1;
         gtk_tree_model_get(GTK_TREE_MODEL(priv->acct_store), &child_iter,
                            ACCT_COL_ORIG_IDX, &orig_idx, -1);
-        if (orig_idx >= 0 && orig_idx < static_cast<int>(priv->accounts.size()))
+        if (orig_idx >= 0 && orig_idx < static_cast<int>(priv->state->accounts.size()))
         {
-            auto& ma = priv->accounts[static_cast<size_t>(orig_idx)];
+            auto& ma = priv->state->accounts[static_cast<size_t>(orig_idx)];
             ma.included = !ma.included;
             if (ma.included && ma.bucket == TaxBucket::Excluded)
                 ma.bucket = TaxBucket::Taxable;
@@ -3996,9 +3634,9 @@ set_visible_accounts_included(GncPluginPageRetirementPrivate* priv, bool include
             int orig_idx = -1;
             gtk_tree_model_get(GTK_TREE_MODEL(priv->acct_store), &child_iter,
                                ACCT_COL_ORIG_IDX, &orig_idx, -1);
-            if (orig_idx >= 0 && orig_idx < static_cast<int>(priv->accounts.size()))
+            if (orig_idx >= 0 && orig_idx < static_cast<int>(priv->state->accounts.size()))
             {
-                auto& ma = priv->accounts[static_cast<size_t>(orig_idx)];
+                auto& ma = priv->state->accounts[static_cast<size_t>(orig_idx)];
                 ma.included = include;
                 if (include && ma.bucket == TaxBucket::Excluded)
                     ma.bucket = TaxBucket::Taxable;
@@ -4031,7 +3669,7 @@ static void
 on_auto_classify_accounts(GtkButton*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageRetirementPrivate*>(user_data);
-    for (auto& ma : priv->accounts)
+    for (auto& ma : priv->state->accounts)
     {
         ma.bucket = classify_account_name(ma.full_name);
         ma.included = (ma.bucket != TaxBucket::Excluded);
@@ -4071,10 +3709,10 @@ on_bucket_edited(GtkCellRendererText*, gchar* path_str, gchar* new_text, gpointe
             }
         }
         bool inc = (chosen != TaxBucket::Excluded);
-        if (orig_idx >= 0 && orig_idx < static_cast<int>(priv->accounts.size()))
+        if (orig_idx >= 0 && orig_idx < static_cast<int>(priv->state->accounts.size()))
         {
-            priv->accounts[static_cast<size_t>(orig_idx)].bucket = chosen;
-            priv->accounts[static_cast<size_t>(orig_idx)].included = inc;
+            priv->state->accounts[static_cast<size_t>(orig_idx)].bucket = chosen;
+            priv->state->accounts[static_cast<size_t>(orig_idx)].included = inc;
         }
 
         gtk_list_store_set(priv->acct_store, &child_iter,
@@ -4108,8 +3746,8 @@ on_owner_edited(GtkCellRendererText*, gchar* path_str, gchar* new_text, gpointer
         int orig_idx = -1;
         gtk_tree_model_get(GTK_TREE_MODEL(priv->acct_store), &child_iter, ACCT_COL_ORIG_IDX, &orig_idx, -1);
         const bool is_sp = (g_strcmp0(new_text, "Spouse") == 0);
-        if (orig_idx >= 0 && orig_idx < static_cast<int>(priv->accounts.size()))
-            priv->accounts[static_cast<size_t>(orig_idx)].spouse_owned = is_sp;
+        if (orig_idx >= 0 && orig_idx < static_cast<int>(priv->state->accounts.size()))
+            priv->state->accounts[static_cast<size_t>(orig_idx)].spouse_owned = is_sp;
         gtk_list_store_set(priv->acct_store, &child_iter, ACCT_COL_OWNER_STR, is_sp ? "Spouse" : "Primary", -1);
         update_bucket_summary_label(priv);
         save_state_to_book(priv);
@@ -5100,22 +4738,9 @@ gnc_plugin_page_retirement_destroy_widget(GncPluginPage* plugin_page)
             g_object_unref(priv->plan_cancel);
             priv->plan_cancel = nullptr;
         }
-        if (priv->ai_cancel)
-        {
-            g_cancellable_cancel(priv->ai_cancel);
-            g_object_unref(priv->ai_cancel);
-            priv->ai_cancel = nullptr;
-        }
-        if (priv->ai_models_cancel)
-        {
-            g_cancellable_cancel(priv->ai_models_cancel);
-            g_object_unref(priv->ai_models_cancel);
-            priv->ai_models_cancel = nullptr;
-        }
+        if (priv->state)
+            priv->state->ai_client.cancel_all();
 
-        if (priv->soup_session)
-            g_object_unref(priv->soup_session);
-        priv->soup_session = nullptr;
         priv->tv_ai_response = nullptr;
         priv->lbl_ai_status = nullptr;
         priv->btn_ai_apply = nullptr;

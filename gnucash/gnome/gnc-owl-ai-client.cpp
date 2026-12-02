@@ -101,7 +101,9 @@ struct OwlAiClient::Impl
     Impl()
     {
         session = soup_session_new();
-        soup_session_set_timeout(session, 120);
+        soup_session_set_timeout(session, 600);
+        soup_session_set_idle_timeout(session, 600);
+
     }
 
     ~Impl()
@@ -215,11 +217,21 @@ void on_stream_opened(GObject* source, GAsyncResult* res, gpointer user_data)
     }
 
     const guint status = soup_message_get_status(ctx->msg);
+    if (status == 404 && ctx->provider == AiProvider::Ollama)
+    {
+        g_object_unref(raw_in);
+        if (ctx->streaming_flag) *ctx->streaming_flag = false;
+        if (ctx->cbs.on_error)
+            ctx->cbs.on_error("Model not found on Ollama (HTTP 404). Click 'Refresh Models' to pick an installed model.");
+        delete ctx;
+        return;
+    }
     if (status < 200 || status >= 300)
     {
         const char* reason = soup_message_get_reason_phrase(ctx->msg);
         std::string emsg = "HTTP " + std::to_string(status) + (reason ? (std::string(" ") + reason) : "");
         g_object_unref(raw_in);
+
         if (ctx->streaming_flag) *ctx->streaming_flag = false;
         if (ctx->cbs.on_error)
             ctx->cbs.on_error(emsg);
@@ -289,12 +301,29 @@ std::string OwlAiClient::build_chat_url(const AiEndpointConfig& cfg, bool stream
 {
     std::string base = strip_trailing_slash(cfg.base_url);
     if (cfg.provider == AiProvider::Ollama)
+    {
+        if (base.size() >= 9 && base.compare(base.size() - 9, 9, "/api/chat") == 0)
+            return base;
+        size_t gp = base.find("/api/generate");
+        if (gp != std::string::npos)
+            return base.substr(0, gp) + "/api/chat";
         return base + "/api/chat";
+    }
     if (cfg.provider == AiProvider::Gemini)
     {
+        if (base.find(":streamGenerateContent") != std::string::npos ||
+            base.find(":generateContent") != std::string::npos)
+            return base;
         std::string action = stream ? ":streamGenerateContent?alt=sse" : ":generateContent";
+        if ((base.size() >= 7 && base.compare(base.size() - 7, 7, "/v1beta") == 0) ||
+            (base.size() >= 3 && base.compare(base.size() - 3, 3, "/v1") == 0))
+            return base + "/models/" + cfg.model + action;
         return base + "/v1beta/models/" + cfg.model + action;
     }
+    if (base.size() >= 17 && base.compare(base.size() - 17, 17, "/chat/completions") == 0)
+        return base;
+    if (base.size() >= 3 && base.compare(base.size() - 3, 3, "/v1") == 0)
+        return base + "/chat/completions";
     return base + "/v1/chat/completions";
 }
 
@@ -302,9 +331,24 @@ std::string OwlAiClient::build_models_url(const AiEndpointConfig& cfg)
 {
     std::string base = strip_trailing_slash(cfg.base_url);
     if (cfg.provider == AiProvider::Ollama)
-        return base + "/api/tags";
+    {
+        size_t pos = base.find("/api/");
+        return (pos != std::string::npos ? base.substr(0, pos) : base) + "/api/tags";
+    }
     if (cfg.provider == AiProvider::Gemini)
+    {
+        if (base.size() >= 7 && base.compare(base.size() - 7, 7, "/models") == 0)
+            return base;
+        if ((base.size() >= 7 && base.compare(base.size() - 7, 7, "/v1beta") == 0) ||
+            (base.size() >= 3 && base.compare(base.size() - 3, 3, "/v1") == 0))
+            return base + "/models";
         return base + "/v1beta/models";
+    }
+    size_t pos = base.find("/chat/completions");
+    if (pos != std::string::npos)
+        return base.substr(0, pos) + "/models";
+    if (base.size() >= 3 && base.compare(base.size() - 3, 3, "/v1") == 0)
+        return base + "/models";
     return base + "/v1/models";
 }
 

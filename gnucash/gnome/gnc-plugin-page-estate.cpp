@@ -29,7 +29,7 @@
 #include <gtk/gtk.h>
 #include <glib/gi18n.h>
 #include <glib/gstdio.h>
-#include <libsoup/soup.h>
+
 
 #include <algorithm>
 #include <cmath>
@@ -47,7 +47,9 @@
 #include "gnc-icons.h"
 #include "gnc-plugin-page-estate.h"
 #include "gnc-plugin-retirement.h"
+#include "gnc-owl-ai-client.hpp"
 #include "gnc-retirement-engine.hpp"
+
 #include "gnc-session.h"
 #include "gnc-state.h"
 #include "gnc-ui-util.h"
@@ -132,9 +134,19 @@ struct SectionTabWidgets
     int selected_idx = -1;
 };
 
+struct EstatePageState
+{
+    std::vector<EstateChecklistItem> items;
+    std::vector<BeneficiaryAuditRow> ben_rows;
+    std::vector<IceDirectoryRow> ice_rows;
+    std::vector<FiduciaryContact> contacts;
+    gnc::owl::OwlAiClient ai_client;
+};
+
 struct GncPluginPageEstatePrivate
 {
     GncPluginPageEstate* owner_page = nullptr;
+
     GtkWidget* root_widget = nullptr;
     GtkLabel* lbl_header = nullptr;
 
@@ -219,17 +231,11 @@ struct GncPluginPageEstatePrivate
     GtkTextView* tv_ai_response = nullptr;
     GtkLabel* lbl_ai_status = nullptr;
     GtkWidget* btn_ai_stop = nullptr;
-    SoupSession* soup_session = nullptr;
-    GCancellable* ai_cancel = nullptr;
-    GCancellable* ai_models_cancel = nullptr;
     guint save_timer_id = 0;
 
-    // Data
+    // RAII Data & AI Client
+    EstatePageState* state = nullptr;
 
-    std::vector<EstateChecklistItem> items;
-    std::vector<BeneficiaryAuditRow> ben_rows;
-    std::vector<IceDirectoryRow> ice_rows;
-    std::vector<FiduciaryContact> contacts;
     bool updating_ui = false;
 };
 
@@ -498,12 +504,12 @@ static void populate_default_contacts_only(GncPluginPageEstatePrivate* priv);
 static void
 populate_default_florida_checklist(GncPluginPageEstatePrivate* priv)
 {
-    priv->items.clear();
-    priv->ben_rows.clear();
-    priv->ice_rows.clear();
+    priv->state->items.clear();
+    priv->state->ben_rows.clear();
+    priv->state->ice_rows.clear();
 
     // Section 1: Core Florida Legal Documents (generic, PII-free template)
-    priv->items.push_back({
+    priv->state->items.push_back({
         false, SEC_LEGAL,
         "Last Will & Testament (with Self-Proving Affidavit)",
         "Not Started", "Pre-Retirement", "Florida Estate Attorney", "",
@@ -511,7 +517,7 @@ populate_default_florida_checklist(GncPluginPageEstatePrivate* priv)
         "and serves as a \"pour-over\" safety net if using a trust. Confirm two witnesses and a notarized "
         "self-proving affidavit so witnesses do not have to appear in probate court."
     });
-    priv->items.push_back({
+    priv->state->items.push_back({
         false, SEC_LEGAL,
         "Revocable Living Trust OR Florida Lady Bird Deed (Primary Residence)",
         "Not Started", "Pre-Retirement", "Florida Estate Attorney", "",
@@ -520,7 +526,7 @@ populate_default_florida_checklist(GncPluginPageEstatePrivate* priv)
         "- Lady Bird Deed (Enhanced Life Estate Deed): Lower cost & simple; retains full control to sell/refinance during lifetimes.\n"
         "- Revocable Living Trust: Preferred for unified management during incapacity, staged distributions, or multi-property coverage."
     });
-    priv->items.push_back({
+    priv->state->items.push_back({
         false, SEC_LEGAL,
         "Florida Durable Power of Attorney (Financial)",
         "Not Started", "Pre-Retirement", "Florida Estate Attorney", "",
@@ -528,14 +534,14 @@ populate_default_florida_checklist(GncPluginPageEstatePrivate* priv)
         "if incapacitated. Confirm all \"superpowers\" (gifting, beneficiary changes, trust creation/amendment) "
         "are separately initialed per post-2011 Florida statute (Florida does not recognize springing POAs)."
     });
-    priv->items.push_back({
+    priv->state->items.push_back({
         false, SEC_LEGAL,
         "Designation of Health Care Surrogate & HIPAA Release",
         "Not Started", "Pre-Retirement", "Florida Estate Attorney", "",
         "Names who makes medical decisions if you cannot and grants immediate access to medical records, "
         "including backup or successor surrogates."
     });
-    priv->items.push_back({
+    priv->state->items.push_back({
         false, SEC_LEGAL,
         "Living Will (Florida Statutory End-of-Life Directive)",
         "Not Started", "Pre-Retirement", "Florida Estate Attorney", "",
@@ -543,7 +549,7 @@ populate_default_florida_checklist(GncPluginPageEstatePrivate* priv)
     });
 
     // Section 3: Tax & Inherited-Account Continuity Rules
-    priv->items.push_back({
+    priv->state->items.push_back({
         false, SEC_TAX,
         "Avoid the HSA Non-Spouse Tax Trap",
         "Not Started", "Upon HSA Opening", "Household", "",
@@ -551,7 +557,7 @@ populate_default_florida_checklist(GncPluginPageEstatePrivate* priv)
         "100% ordinary income taxation in the year of death. Never name \"My Estate\" as beneficiary, and spend down "
         "HSAs first later in life if only one spouse remains."
     });
-    priv->items.push_back({
+    priv->state->items.push_back({
         false, SEC_TAX,
         "Plan Around the SECURE Act 10-Year Rule (Roth Conversion Ladder)",
         "Not Started", "Conversion Window", "Household", "",
@@ -559,14 +565,14 @@ populate_default_florida_checklist(GncPluginPageEstatePrivate* priv)
         "inherited Traditional IRAs within 10 years. Evaluate Roth conversions in low-bracket years so "
         "inherited Roth balances grow and distribute tax-free over that 10-year window."
     });
-    priv->items.push_back({
+    priv->state->items.push_back({
         false, SEC_TAX,
         "Confirm \"Per Stirpes\" Designations Across All Accounts",
         "Not Started", "Annual Audit", "Household", "",
         "Select per stirpes (not per capita) across all retirement and TOD/POD accounts so a predeceased "
         "contingent beneficiary's share passes to their descendants."
     });
-    priv->items.push_back({
+    priv->state->items.push_back({
         false, SEC_TAX,
         "File the Survivor Social Security Playbook in Estate Binder",
         "Not Started", "Pre-Retirement", "Household", "",
@@ -576,28 +582,28 @@ populate_default_florida_checklist(GncPluginPageEstatePrivate* priv)
     });
 
     // Section 4: Operational ICE & Digital Continuity
-    priv->items.push_back({
+    priv->state->items.push_back({
         false, SEC_ICE,
         "Master Account & Bill-Pay Directory (Encrypted / Safe Copy)",
         "Not Started", "Annual Audit", "Household", "",
         "Maintain one encrypted (or fireproof-safe) sheet listing every financial institution, account identifier, "
         "insurance policy (home, auto, umbrella, ACA/Medicare), county property tax parcel ID, and recurring auto-pay bills."
     });
-    priv->items.push_back({
+    priv->state->items.push_back({
         false, SEC_ICE,
         "Password Manager & 2FA Recovery Keys in Physical Safe",
         "Not Started", "Annual Audit", "Household", "",
         "Enable emergency access or store master credentials, authenticator recovery codes, and hardware backup keys "
         "in the physical safe so brokerage, banking, SSA, and healthcare portals remain accessible."
     });
-    priv->items.push_back({
+    priv->state->items.push_back({
         false, SEC_ICE,
         "Email & Personal Domain Continuity Documentation",
         "Not Started", "Annual Audit", "Household", "",
         "Document registrar logins, renewal dates, and admin credentials for personal email domain and cloud "
         "storage so account-recovery emails never lapse."
     });
-    priv->items.push_back({
+    priv->state->items.push_back({
         false, SEC_ICE,
         "Annual Estate, Beneficiary & ICE Audit",
         "Not Started", "Annual Nov 15", "Household", "",
@@ -606,60 +612,60 @@ populate_default_florida_checklist(GncPluginPageEstatePrivate* priv)
     });
 
     // Section 2: Account Titling & Beneficiary Audit
-    priv->ben_rows.push_back({
+    priv->state->ben_rows.push_back({
         false, "Primary Employer 401(k) / 403(b)", "",
         "Spouse (100%)", "Heirs (equal split, per stirpes)",
         "Re-verify immediately upon IRA rollover", "", ""
     });
-    priv->ben_rows.push_back({
+    priv->state->ben_rows.push_back({
         false, "Spouse Employer 403(b) / 401(k)", "",
         "Spouse (100%)", "Heirs (equal split, per stirpes)",
         "Re-verify immediately upon IRA rollover", "", ""
     });
-    priv->ben_rows.push_back({
+    priv->state->ben_rows.push_back({
         false, "Traditional & Roth IRAs", "",
         "Spouse (100%)", "Heirs (equal split, per stirpes)",
         "Verify after custodian transfers or Roth conversions", "", ""
     });
-    priv->ben_rows.push_back({
+    priv->state->ben_rows.push_back({
         false, "HSAs (Separate per Spouse)", "",
         "Spouse MUST be Primary (100%)", "Heirs (equal split, per stirpes)",
         "Verify immediately upon opening", "", ""
     });
-    priv->ben_rows.push_back({
+    priv->state->ben_rows.push_back({
         false, "Checking / Savings / CDs", "",
         "JTWROS (Spouse)", "POD to Heirs (per stirpes)",
         "Verify POD active on every sub-account", "", ""
     });
-    priv->ben_rows.push_back({
+    priv->state->ben_rows.push_back({
         false, "Taxable Brokerage", "",
         "JTWROS (Spouse)", "TOD to Heirs (per stirpes)",
         "Confirm TOD form on file", "", ""
     });
-    priv->ben_rows.push_back({
+    priv->state->ben_rows.push_back({
         false, "529 Education Plan(s)", "",
         "Owner (Current Spouse)", "Successor Owner: Other Spouse",
         "Verify successor owner to prevent probate freeze", "", ""
     });
-    priv->ben_rows.push_back({
+    priv->state->ben_rows.push_back({
         false, "Primary Residence (Florida Homestead)", "",
         "Tenants by the Entirety (TBE)", "Lady Bird Deed or Revocable Trust",
         "Pull county recorded deed to confirm exact wording", "", ""
     });
-    priv->ben_rows.push_back({
+    priv->state->ben_rows.push_back({
         false, "Vehicles", "",
         "Joint Title with \"OR\" (not \"AND\")", "Florida exempt-property rules",
         "Check Florida DMV titles for \"OR\" survivorship wording", "", ""
     });
 
     // Section 4: Starter ICE Directory
-    priv->ice_rows.push_back({false, "Financial", "Primary Brokerage / IRA Custodian", "IRAs / Brokerage / Rollovers", "Password Manager + Safe Backup", "Verify TOD/Beneficiaries"});
-    priv->ice_rows.push_back({false, "Financial", "Primary Bank / Credit Union", "Checking, Savings, CDs", "Password Manager + Safe Backup", "Verify POD on all sub-accounts"});
-    priv->ice_rows.push_back({false, "Property/Tax", "County Property Appraiser / Tax", "Primary Residence Parcel ID", "Estate Binder + Safe", "Verify Homestead & TBE/Lady Bird Deed"});
-    priv->ice_rows.push_back({false, "Insurance", "Home / Auto / Umbrella / Health", "Policy #s & Carrier Portals", "Estate Binder + Password Manager", "Verify auto-pay & coverage dates"});
-    priv->ice_rows.push_back({false, "Password/2FA", "Password Manager & Hardware 2FA Keys", "Master Vault + Recovery Codes", "Home Fireproof Safe", "Test emergency access annually"});
-    priv->ice_rows.push_back({false, "Email/Domain", "Personal Email & Domain Registrar", "Domain Admin & Cloud Storage", "Password Manager + Safe Backup", "Check renewal dates & recovery email"});
-    priv->ice_rows.push_back({false, "Financial", "SSA.gov / Login.gov", "Social Security Benefit Accounts", "Password Manager + Safe Backup", "Includes Survivor SS Playbook"});
+    priv->state->ice_rows.push_back({false, "Financial", "Primary Brokerage / IRA Custodian", "IRAs / Brokerage / Rollovers", "Password Manager + Safe Backup", "Verify TOD/Beneficiaries"});
+    priv->state->ice_rows.push_back({false, "Financial", "Primary Bank / Credit Union", "Checking, Savings, CDs", "Password Manager + Safe Backup", "Verify POD on all sub-accounts"});
+    priv->state->ice_rows.push_back({false, "Property/Tax", "County Property Appraiser / Tax", "Primary Residence Parcel ID", "Estate Binder + Safe", "Verify Homestead & TBE/Lady Bird Deed"});
+    priv->state->ice_rows.push_back({false, "Insurance", "Home / Auto / Umbrella / Health", "Policy #s & Carrier Portals", "Estate Binder + Password Manager", "Verify auto-pay & coverage dates"});
+    priv->state->ice_rows.push_back({false, "Password/2FA", "Password Manager & Hardware 2FA Keys", "Master Vault + Recovery Codes", "Home Fireproof Safe", "Test emergency access annually"});
+    priv->state->ice_rows.push_back({false, "Email/Domain", "Personal Email & Domain Registrar", "Domain Admin & Cloud Storage", "Password Manager + Safe Backup", "Check renewal dates & recovery email"});
+    priv->state->ice_rows.push_back({false, "Financial", "SSA.gov / Login.gov", "Social Security Benefit Accounts", "Password Manager + Safe Backup", "Includes Survivor SS Playbook"});
 
     populate_default_contacts_only(priv);
 }
@@ -668,50 +674,50 @@ populate_default_florida_checklist(GncPluginPageEstatePrivate* priv)
 static void
 populate_default_contacts_only(GncPluginPageEstatePrivate* priv)
 {
-    priv->contacts.clear();
-    priv->contacts.push_back({"Personal Representative (Executor)", "Spouse / Primary", "", "", "", "Primary executor named in Will"});
-    priv->contacts.push_back({"Backup Executor", "", "", "", "", "Alternate executor"});
-    priv->contacts.push_back({"Financial POA Agent", "Spouse / Primary", "", "", "", "Durable financial power of attorney"});
-    priv->contacts.push_back({"Backup Financial POA Agent", "", "", "", "", "Successor financial agent"});
-    priv->contacts.push_back({"Health Care Surrogate / Proxy", "Spouse / Primary", "", "", "", "Medical decision-maker"});
-    priv->contacts.push_back({"Estate Planning Attorney", "", "", "", "", "Drafts/reviews state estate documents"});
-    priv->contacts.push_back({"CPA / Tax Advisor", "", "", "", "", "Tax & inherited IRA planning"});
-    priv->contacts.push_back({"Insurance Agent / Broker", "", "", "", "", "Home, auto, umbrella, health"});
+    priv->state->contacts.clear();
+    priv->state->contacts.push_back({"Personal Representative (Executor)", "Spouse / Primary", "", "", "", "Primary executor named in Will"});
+    priv->state->contacts.push_back({"Backup Executor", "", "", "", "", "Alternate executor"});
+    priv->state->contacts.push_back({"Financial POA Agent", "Spouse / Primary", "", "", "", "Durable financial power of attorney"});
+    priv->state->contacts.push_back({"Backup Financial POA Agent", "", "", "", "", "Successor financial agent"});
+    priv->state->contacts.push_back({"Health Care Surrogate / Proxy", "Spouse / Primary", "", "", "", "Medical decision-maker"});
+    priv->state->contacts.push_back({"Estate Planning Attorney", "", "", "", "", "Drafts/reviews state estate documents"});
+    priv->state->contacts.push_back({"CPA / Tax Advisor", "", "", "", "", "Tax & inherited IRA planning"});
+    priv->state->contacts.push_back({"Insurance Agent / Broker", "", "", "", "", "Home, auto, umbrella, health"});
 }
 
 static void
 populate_generic_us_template(GncPluginPageEstatePrivate* priv, const std::string& state_name)
 {
-    priv->items.clear();
-    priv->ben_rows.clear();
-    priv->ice_rows.clear();
+    priv->state->items.clear();
+    priv->state->ben_rows.clear();
+    priv->state->ice_rows.clear();
 
-    priv->items.push_back({false, SEC_LEGAL, "Last Will & Testament (Self-Proving Affidavit)", "Not Started", "Pre-Retirement", state_name + " Estate Attorney", "", "Names executor/personal representative, guardianship if needed, and pour-over provisions.", ""});
-    priv->items.push_back({false, SEC_LEGAL, "Revocable Living Trust or Transfer-on-Death (TOD) Deed", "Not Started", "Pre-Retirement", state_name + " Estate Attorney", "", "Avoids probate in " + state_name + " and provides incapacity management.", ""});
-    priv->items.push_back({false, SEC_LEGAL, "Durable Power of Attorney (Financial)", "Not Started", "Pre-Retirement", state_name + " Estate Attorney", "", "Verify state-specific statutory POA requirements in " + state_name + ".", ""});
-    priv->items.push_back({false, SEC_LEGAL, "Health Care Proxy / Advance Directive & HIPAA Release", "Not Started", "Pre-Retirement", state_name + " Estate Attorney", "", "Appoints medical agent and grants HIPAA record access.", ""});
-    priv->items.push_back({false, SEC_LEGAL, "Living Will", "Not Started", "Pre-Retirement", state_name + " Estate Attorney", "", "Documents end-of-life care preferences.", ""});
+    priv->state->items.push_back({false, SEC_LEGAL, "Last Will & Testament (Self-Proving Affidavit)", "Not Started", "Pre-Retirement", state_name + " Estate Attorney", "", "Names executor/personal representative, guardianship if needed, and pour-over provisions.", ""});
+    priv->state->items.push_back({false, SEC_LEGAL, "Revocable Living Trust or Transfer-on-Death (TOD) Deed", "Not Started", "Pre-Retirement", state_name + " Estate Attorney", "", "Avoids probate in " + state_name + " and provides incapacity management.", ""});
+    priv->state->items.push_back({false, SEC_LEGAL, "Durable Power of Attorney (Financial)", "Not Started", "Pre-Retirement", state_name + " Estate Attorney", "", "Verify state-specific statutory POA requirements in " + state_name + ".", ""});
+    priv->state->items.push_back({false, SEC_LEGAL, "Health Care Proxy / Advance Directive & HIPAA Release", "Not Started", "Pre-Retirement", state_name + " Estate Attorney", "", "Appoints medical agent and grants HIPAA record access.", ""});
+    priv->state->items.push_back({false, SEC_LEGAL, "Living Will", "Not Started", "Pre-Retirement", state_name + " Estate Attorney", "", "Documents end-of-life care preferences.", ""});
 
-    priv->items.push_back({false, SEC_TAX, "Avoid HSA Non-Spouse Tax Trap", "Not Started", "Ongoing", "Account Owner", "", "Name spouse as primary HSA beneficiary; non-spouse heirs face 100% ordinary income tax at death.", ""});
-    priv->items.push_back({false, SEC_TAX, "Plan Around SECURE Act 10-Year Rule", "Not Started", "Ongoing", "Account Owner", "", "Non-spouse heirs must empty inherited IRAs within 10 years; evaluate Roth conversions.", ""});
-    priv->items.push_back({false, SEC_TAX, "Confirm Per Stirpes Designations", "Not Started", "Annual Audit", "Account Owner", "", "Use per stirpes across retirement and TOD/POD accounts.", ""});
-    priv->items.push_back({false, SEC_TAX, "Survivor Social Security & Pension Playbook", "Not Started", "Pre-Retirement", "Spouse / Executor", "", "Document exact claiming instructions so surviving spouse switches to higher benefit.", ""});
+    priv->state->items.push_back({false, SEC_TAX, "Avoid HSA Non-Spouse Tax Trap", "Not Started", "Ongoing", "Account Owner", "", "Name spouse as primary HSA beneficiary; non-spouse heirs face 100% ordinary income tax at death.", ""});
+    priv->state->items.push_back({false, SEC_TAX, "Plan Around SECURE Act 10-Year Rule", "Not Started", "Ongoing", "Account Owner", "", "Non-spouse heirs must empty inherited IRAs within 10 years; evaluate Roth conversions.", ""});
+    priv->state->items.push_back({false, SEC_TAX, "Confirm Per Stirpes Designations", "Not Started", "Annual Audit", "Account Owner", "", "Use per stirpes across retirement and TOD/POD accounts.", ""});
+    priv->state->items.push_back({false, SEC_TAX, "Survivor Social Security & Pension Playbook", "Not Started", "Pre-Retirement", "Spouse / Executor", "", "Document exact claiming instructions so surviving spouse switches to higher benefit.", ""});
 
-    priv->items.push_back({false, SEC_ICE, "Master Account & Bill-Pay Directory", "Not Started", "Annual Audit", "Household", "", "Encrypted/safe sheet listing institutions, policies, property tax IDs, and auto-pay bills.", ""});
-    priv->items.push_back({false, SEC_ICE, "Password Manager & 2FA Recovery Keys", "Not Started", "Annual Audit", "Household", "", "Store emergency access and hardware 2FA backup codes in physical safe.", ""});
-    priv->items.push_back({false, SEC_ICE, "Email & Domain Continuity", "Not Started", "Annual Audit", "Household", "", "Document registrar logins and recovery emails.", ""});
+    priv->state->items.push_back({false, SEC_ICE, "Master Account & Bill-Pay Directory", "Not Started", "Annual Audit", "Household", "", "Encrypted/safe sheet listing institutions, policies, property tax IDs, and auto-pay bills.", ""});
+    priv->state->items.push_back({false, SEC_ICE, "Password Manager & 2FA Recovery Keys", "Not Started", "Annual Audit", "Household", "", "Store emergency access and hardware 2FA backup codes in physical safe.", ""});
+    priv->state->items.push_back({false, SEC_ICE, "Email & Domain Continuity", "Not Started", "Annual Audit", "Household", "", "Document registrar logins and recovery emails.", ""});
 
-    priv->ben_rows.push_back({false, "Primary 401(k) / 403(b)", "", "Spouse (100%)", "Heirs (per stirpes)", "Re-verify upon IRA rollover", "", "", "", ""});
-    priv->ben_rows.push_back({false, "Traditional & Roth IRAs", "", "Spouse (100%)", "Heirs (per stirpes)", "Verify after annual contributions/conversions", "", "", "", ""});
-    priv->ben_rows.push_back({false, "HSA(s)", "", "Spouse (100%)", "Heirs (per stirpes)", "Verify upon opening", "", "", "", ""});
-    priv->ben_rows.push_back({false, "Checking / Savings / CDs", "", "JTWROS", "POD to Heirs", "Annual audit", "", "", "", ""});
-    priv->ben_rows.push_back({false, "Taxable Brokerage", "", "JTWROS", "TOD to Heirs", "Annual audit", "", "", "", ""});
-    priv->ben_rows.push_back({false, "Primary Residence", "", "Joint / TBE / Trust", "Trust or TOD/Lady Bird Deed", "Verify recorded deed", "", "", "", ""});
+    priv->state->ben_rows.push_back({false, "Primary 401(k) / 403(b)", "", "Spouse (100%)", "Heirs (per stirpes)", "Re-verify upon IRA rollover", "", "", "", ""});
+    priv->state->ben_rows.push_back({false, "Traditional & Roth IRAs", "", "Spouse (100%)", "Heirs (per stirpes)", "Verify after annual contributions/conversions", "", "", "", ""});
+    priv->state->ben_rows.push_back({false, "HSA(s)", "", "Spouse (100%)", "Heirs (per stirpes)", "Verify upon opening", "", "", "", ""});
+    priv->state->ben_rows.push_back({false, "Checking / Savings / CDs", "", "JTWROS", "POD to Heirs", "Annual audit", "", "", "", ""});
+    priv->state->ben_rows.push_back({false, "Taxable Brokerage", "", "JTWROS", "TOD to Heirs", "Annual audit", "", "", "", ""});
+    priv->state->ben_rows.push_back({false, "Primary Residence", "", "Joint / TBE / Trust", "Trust or TOD/Lady Bird Deed", "Verify recorded deed", "", "", "", ""});
 
-    priv->ice_rows.push_back({false, "Financial", "Primary Brokerage / IRA Custodian", "", "Password Manager + Safe", ""});
-    priv->ice_rows.push_back({false, "Financial", "Primary Bank / Credit Union", "", "Password Manager + Safe", ""});
-    priv->ice_rows.push_back({false, "Insurance", "Home / Auto / Umbrella / Health", "", "Estate Binder", ""});
-    priv->ice_rows.push_back({false, "Password/2FA", "Password Manager & 2FA Backup Keys", "", "Fireproof Safe", ""});
+    priv->state->ice_rows.push_back({false, "Financial", "Primary Brokerage / IRA Custodian", "", "Password Manager + Safe", ""});
+    priv->state->ice_rows.push_back({false, "Financial", "Primary Bank / Credit Union", "", "Password Manager + Safe", ""});
+    priv->state->ice_rows.push_back({false, "Insurance", "Home / Auto / Umbrella / Health", "", "Estate Binder", ""});
+    priv->state->ice_rows.push_back({false, "Password/2FA", "Password Manager & 2FA Backup Keys", "", "Fireproof Safe", ""});
 
     populate_default_contacts_only(priv);
 }
@@ -799,10 +805,10 @@ write_estate_to_keyfile(GncPluginPageEstatePrivate* priv, GKeyFile* kf)
     set_entry("next_audit", priv->entry_next_audit);
 
     g_key_file_remove_group(kf, ESTATE_GROUP_ITEMS, nullptr);
-    g_key_file_set_integer(kf, ESTATE_GROUP_ITEMS, "count", static_cast<int>(priv->items.size()));
-    for (size_t i = 0; i < priv->items.size(); ++i)
+    g_key_file_set_integer(kf, ESTATE_GROUP_ITEMS, "count", static_cast<int>(priv->state->items.size()));
+    for (size_t i = 0; i < priv->state->items.size(); ++i)
     {
-        const auto& it = priv->items[i];
+        const auto& it = priv->state->items[i];
         std::string val = std::string(it.done ? "1" : "0") + "|" +
                           std::to_string(it.section) + "|" +
                           sanitize_field(it.title) + "|" +
@@ -821,10 +827,10 @@ write_estate_to_keyfile(GncPluginPageEstatePrivate* priv, GKeyFile* kf)
     }
 
     g_key_file_remove_group(kf, ESTATE_GROUP_BEN, nullptr);
-    g_key_file_set_integer(kf, ESTATE_GROUP_BEN, "count", static_cast<int>(priv->ben_rows.size()));
-    for (size_t i = 0; i < priv->ben_rows.size(); ++i)
+    g_key_file_set_integer(kf, ESTATE_GROUP_BEN, "count", static_cast<int>(priv->state->ben_rows.size()));
+    for (size_t i = 0; i < priv->state->ben_rows.size(); ++i)
     {
-        const auto& b = priv->ben_rows[i];
+        const auto& b = priv->state->ben_rows[i];
         std::string val = std::string(b.verified ? "1" : "0") + "|" +
                           sanitize_field(b.account_name) + "|" +
                           sanitize_field(b.approx_value) + "|" +
@@ -840,10 +846,10 @@ write_estate_to_keyfile(GncPluginPageEstatePrivate* priv, GKeyFile* kf)
     }
 
     g_key_file_remove_group(kf, ESTATE_GROUP_ICE, nullptr);
-    g_key_file_set_integer(kf, ESTATE_GROUP_ICE, "count", static_cast<int>(priv->ice_rows.size()));
-    for (size_t i = 0; i < priv->ice_rows.size(); ++i)
+    g_key_file_set_integer(kf, ESTATE_GROUP_ICE, "count", static_cast<int>(priv->state->ice_rows.size()));
+    for (size_t i = 0; i < priv->state->ice_rows.size(); ++i)
     {
-        const auto& r = priv->ice_rows[i];
+        const auto& r = priv->state->ice_rows[i];
         std::string val = std::string(r.verified ? "1" : "0") + "|" +
                           sanitize_field(r.category) + "|" +
                           sanitize_field(r.institution) + "|" +
@@ -855,10 +861,10 @@ write_estate_to_keyfile(GncPluginPageEstatePrivate* priv, GKeyFile* kf)
     }
 
     g_key_file_remove_group(kf, ESTATE_GROUP_CONTACTS, nullptr);
-    g_key_file_set_integer(kf, ESTATE_GROUP_CONTACTS, "count", static_cast<int>(priv->contacts.size()));
-    for (size_t i = 0; i < priv->contacts.size(); ++i)
+    g_key_file_set_integer(kf, ESTATE_GROUP_CONTACTS, "count", static_cast<int>(priv->state->contacts.size()));
+    for (size_t i = 0; i < priv->state->contacts.size(); ++i)
     {
-        const auto& c = priv->contacts[i];
+        const auto& c = priv->state->contacts[i];
         std::string val = sanitize_field(c.role) + "|" +
                           sanitize_field(c.name) + "|" +
                           sanitize_field(c.firm_org) + "|" +
@@ -982,7 +988,7 @@ load_estate_from_keyfile(GncPluginPageEstatePrivate* priv, GKeyFile* kf)
     if (priv->entry_next_audit)
         gtk_entry_set_text(priv->entry_next_audit, get_str(ESTATE_GROUP_META, "next_audit", "Nov 15 (Annual Tax & MAGI Audit)").c_str());
 
-    priv->items.clear();
+    priv->state->items.clear();
     int n_items = g_key_file_get_integer(kf, ESTATE_GROUP_ITEMS, "count", nullptr);
     for (int i = 0; i < n_items; ++i)
     {
@@ -1003,10 +1009,10 @@ load_estate_from_keyfile(GncPluginPageEstatePrivate* priv, GKeyFile* kf)
         it.sp1_date = p[10];
         it.sp2_status = p[11].empty() ? it.status : p[11];
         it.sp2_date = p[12];
-        priv->items.push_back(std::move(it));
+        priv->state->items.push_back(std::move(it));
     }
 
-    priv->ben_rows.clear();
+    priv->state->ben_rows.clear();
     int n_ben = g_key_file_get_integer(kf, ESTATE_GROUP_BEN, "count", nullptr);
     for (int i = 0; i < n_ben; ++i)
     {
@@ -1024,10 +1030,10 @@ load_estate_from_keyfile(GncPluginPageEstatePrivate* priv, GKeyFile* kf)
         b.notes = unescape_multiline(p[7]);
         b.linked_gnucash_acct = p[8];
         b.doc_path = p[9];
-        priv->ben_rows.push_back(std::move(b));
+        priv->state->ben_rows.push_back(std::move(b));
     }
 
-    priv->ice_rows.clear();
+    priv->state->ice_rows.clear();
     int n_ice = g_key_file_get_integer(kf, ESTATE_GROUP_ICE, "count", nullptr);
     for (int i = 0; i < n_ice; ++i)
     {
@@ -1041,10 +1047,10 @@ load_estate_from_keyfile(GncPluginPageEstatePrivate* priv, GKeyFile* kf)
         r.account_policy_id = p[3];
         r.recovery_location = p[4];
         r.notes = unescape_multiline(p[5]);
-        priv->ice_rows.push_back(std::move(r));
+        priv->state->ice_rows.push_back(std::move(r));
     }
 
-    priv->contacts.clear();
+    priv->state->contacts.clear();
     if (g_key_file_has_group(kf, ESTATE_GROUP_CONTACTS))
     {
         int n_ct = g_key_file_get_integer(kf, ESTATE_GROUP_CONTACTS, "count", nullptr);
@@ -1060,10 +1066,10 @@ load_estate_from_keyfile(GncPluginPageEstatePrivate* priv, GKeyFile* kf)
             c.phone = p[3];
             c.email = p[4];
             c.notes = unescape_multiline(p[5]);
-            priv->contacts.push_back(std::move(c));
+            priv->state->contacts.push_back(std::move(c));
         }
     }
-    if (priv->contacts.empty())
+    if (priv->state->contacts.empty())
         populate_default_contacts_only(priv);
 
     if (g_key_file_has_group(kf, ESTATE_GROUP_HEIR_TAX))
@@ -1088,7 +1094,7 @@ load_estate_from_keyfile(GncPluginPageEstatePrivate* priv, GKeyFile* kf)
     }
 
     priv->updating_ui = false;
-    return !priv->items.empty();
+    return !priv->state->items.empty();
 }
 
 static void
@@ -1099,21 +1105,21 @@ update_progress_bars_and_triggers(GncPluginPageEstatePrivate* priv)
 
     int sec_tot[3] = {0, 0, 0};
     int sec_done[3] = {0, 0, 0};
-    for (const auto& it : priv->items)
+    for (const auto& it : priv->state->items)
     {
         int s = std::clamp(it.section, 0, 2);
         sec_tot[s]++;
         if (it.done) sec_done[s]++;
     }
 
-    int ben_tot = static_cast<int>(priv->ben_rows.size());
+    int ben_tot = static_cast<int>(priv->state->ben_rows.size());
     int ben_done = 0;
-    for (const auto& b : priv->ben_rows)
+    for (const auto& b : priv->state->ben_rows)
         if (b.verified) ben_done++;
 
-    int ice_tot = static_cast<int>(priv->ice_rows.size());
+    int ice_tot = static_cast<int>(priv->state->ice_rows.size());
     int ice_done = 0;
-    for (const auto& r : priv->ice_rows)
+    for (const auto& r : priv->state->ice_rows)
         if (r.verified) ice_done++;
 
     auto set_pbar = [](GtkProgressBar* pb, int done, int tot, const char* label) {
@@ -1149,7 +1155,7 @@ update_progress_bars_and_triggers(GncPluginPageEstatePrivate* priv)
         std::ostringstream os;
         os << "OPEN ACTION ITEMS & MANDATORY RE-CHECK TRIGGERS\n";
         os << "==================================================\n\n";
-        for (const auto& it : priv->items)
+        for (const auto& it : priv->state->items)
         {
             if (!it.done)
             {
@@ -1163,7 +1169,7 @@ update_progress_bars_and_triggers(GncPluginPageEstatePrivate* priv)
         }
         os << "\nBENEFICIARY & TITLING AUDITS PENDING VERIFICATION\n";
         os << "--------------------------------------------------\n";
-        for (const auto& b : priv->ben_rows)
+        for (const auto& b : priv->state->ben_rows)
         {
             if (!b.verified)
             {
@@ -1185,9 +1191,9 @@ refresh_section_store(GncPluginPageEstatePrivate* priv, int sec)
     auto& tab = priv->sec_tabs[sec];
     if (!tab.store) return;
     gtk_list_store_clear(tab.store);
-    for (size_t i = 0; i < priv->items.size(); ++i)
+    for (size_t i = 0; i < priv->state->items.size(); ++i)
     {
-        const auto& it = priv->items[i];
+        const auto& it = priv->state->items[i];
         if (it.section != sec) continue;
         std::string sp1 = it.sp1_status + (it.sp1_date.empty() ? "" : " (" + it.sp1_date + ")");
         std::string sp2 = it.sp2_status + (it.sp2_date.empty() ? "" : " (" + it.sp2_date + ")");
@@ -1212,9 +1218,9 @@ refresh_ben_store(GncPluginPageEstatePrivate* priv)
 {
     if (!priv->ben_store) return;
     gtk_list_store_clear(priv->ben_store);
-    for (size_t i = 0; i < priv->ben_rows.size(); ++i)
+    for (size_t i = 0; i < priv->state->ben_rows.size(); ++i)
     {
-        const auto& b = priv->ben_rows[i];
+        const auto& b = priv->state->ben_rows[i];
         bool stale = !b.verified || is_date_stale(b.last_verified_date);
         const char* color = !b.verified ? "#a34815" : (stale ? "#b45309" : "#1b7a3d");
         std::string status_date = b.last_verified_date;
@@ -1244,7 +1250,7 @@ refresh_ben_store(GncPluginPageEstatePrivate* priv)
         {
             if (!ac.is_leaf || ac.balance <= 0.01) continue;
             bool found = false;
-            for (const auto& b : priv->ben_rows)
+            for (const auto& b : priv->state->ben_rows)
             {
                 if (b.linked_gnucash_acct.empty()) continue;
                 if (b.linked_gnucash_acct == ac.full_name ||
@@ -1277,9 +1283,9 @@ refresh_contact_store(GncPluginPageEstatePrivate* priv)
 {
     if (!priv->contact_store) return;
     gtk_list_store_clear(priv->contact_store);
-    for (size_t i = 0; i < priv->contacts.size(); ++i)
+    for (size_t i = 0; i < priv->state->contacts.size(); ++i)
     {
-        const auto& c = priv->contacts[i];
+        const auto& c = priv->state->contacts[i];
         GtkTreeIter iter;
         gtk_list_store_append(priv->contact_store, &iter);
         gtk_list_store_set(priv->contact_store, &iter,
@@ -1415,9 +1421,9 @@ refresh_ice_store(GncPluginPageEstatePrivate* priv)
 {
     if (!priv->ice_store) return;
     gtk_list_store_clear(priv->ice_store);
-    for (size_t i = 0; i < priv->ice_rows.size(); ++i)
+    for (size_t i = 0; i < priv->state->ice_rows.size(); ++i)
     {
-        const auto& r = priv->ice_rows[i];
+        const auto& r = priv->state->ice_rows[i];
         GtkTreeIter iter;
         gtk_list_store_append(priv->ice_store, &iter);
         gtk_list_store_set(priv->ice_store, &iter,
@@ -1520,9 +1526,9 @@ on_sec_toggle(GtkCellRendererToggle*, gchar* path_str, gpointer user_data)
     {
         gint idx = -1;
         gtk_tree_model_get(GTK_TREE_MODEL(tab.store), &iter, 0, &idx, -1);
-        if (idx >= 0 && idx < static_cast<gint>(priv->items.size()))
+        if (idx >= 0 && idx < static_cast<gint>(priv->state->items.size()))
         {
-            auto& it = priv->items[idx];
+            auto& it = priv->state->items[idx];
             it.done = !it.done;
             it.status = it.done ? "Completed" : "Not Started";
             if (it.done && it.completed_date.empty())
@@ -1568,10 +1574,10 @@ on_sec_selection_changed(GtkTreeSelection* sel, gpointer user_data)
     {
         gint idx = -1;
         gtk_tree_model_get(model, &iter, 0, &idx, -1);
-        if (idx >= 0 && idx < static_cast<gint>(priv->items.size()))
+        if (idx >= 0 && idx < static_cast<gint>(priv->state->items.size()))
         {
             tab.selected_idx = idx;
-            const auto& it = priv->items[idx];
+            const auto& it = priv->state->items[idx];
             gtk_entry_set_text(tab.entry_title, it.title.c_str());
             int st = 0;
             if (it.status == "In Progress") st = 1;
@@ -1617,10 +1623,10 @@ on_sec_update_clicked(GtkButton*, gpointer user_data)
     auto* priv = pair->first;
     int sec = pair->second;
     auto& tab = priv->sec_tabs[sec];
-    if (tab.selected_idx < 0 || tab.selected_idx >= static_cast<gint>(priv->items.size()))
+    if (tab.selected_idx < 0 || tab.selected_idx >= static_cast<gint>(priv->state->items.size()))
         return;
 
-    auto& it = priv->items[tab.selected_idx];
+    auto& it = priv->state->items[tab.selected_idx];
     it.title = gtk_entry_get_text(tab.entry_title);
     gchar* st_txt = gtk_combo_box_text_get_active_text(tab.combo_status);
     it.status = st_txt ? st_txt : "Not Started";
@@ -1707,8 +1713,8 @@ on_sec_add_clicked(GtkButton*, gpointer user_data)
     if (tab.entry_sp2_date) it.sp2_date = gtk_entry_get_text(tab.entry_sp2_date);
     it.details = read_text_view(tab.tv_details);
 
-    priv->items.push_back(std::move(it));
-    tab.selected_idx = static_cast<int>(priv->items.size()) - 1;
+    priv->state->items.push_back(std::move(it));
+    tab.selected_idx = static_cast<int>(priv->state->items.size()) - 1;
     refresh_section_store(priv, sec);
     update_progress_bars_and_triggers(priv);
     save_estate_state(priv, true);
@@ -1721,9 +1727,9 @@ on_sec_delete_clicked(GtkButton*, gpointer user_data)
     auto* priv = pair->first;
     int sec = pair->second;
     auto& tab = priv->sec_tabs[sec];
-    if (tab.selected_idx < 0 || tab.selected_idx >= static_cast<gint>(priv->items.size()))
+    if (tab.selected_idx < 0 || tab.selected_idx >= static_cast<gint>(priv->state->items.size()))
         return;
-    priv->items.erase(priv->items.begin() + tab.selected_idx);
+    priv->state->items.erase(priv->state->items.begin() + tab.selected_idx);
     for (int s = 0; s < 3; ++s)
     {
         priv->sec_tabs[s].selected_idx = -1;
@@ -1743,9 +1749,9 @@ on_sec_browse_doc_clicked(GtkButton*, gpointer user_data)
     auto& tab = priv->sec_tabs[sec];
     browse_and_set_doc_path(tab.entry_doc, get_estate_parent_window(priv));
 
-    if (tab.selected_idx >= 0 && tab.selected_idx < static_cast<gint>(priv->items.size()) && tab.entry_doc)
+    if (tab.selected_idx >= 0 && tab.selected_idx < static_cast<gint>(priv->state->items.size()) && tab.entry_doc)
     {
-        priv->items[tab.selected_idx].doc_path = gtk_entry_get_text(tab.entry_doc);
+        priv->state->items[tab.selected_idx].doc_path = gtk_entry_get_text(tab.entry_doc);
         save_estate_state(priv, true);
     }
 }
@@ -1767,9 +1773,9 @@ on_ben_toggle(GtkCellRendererToggle*, gchar* path_str, gpointer user_data)
     {
         gint idx = -1;
         gtk_tree_model_get(GTK_TREE_MODEL(priv->ben_store), &iter, 0, &idx, -1);
-        if (idx >= 0 && idx < static_cast<gint>(priv->ben_rows.size()))
+        if (idx >= 0 && idx < static_cast<gint>(priv->state->ben_rows.size()))
         {
-            auto& b = priv->ben_rows[idx];
+            auto& b = priv->state->ben_rows[idx];
             b.verified = !b.verified;
             b.last_verified_date = b.verified ? today_iso_date() : "";
             priv->selected_ben_idx = -1;
@@ -1833,10 +1839,10 @@ on_ben_selection_changed(GtkTreeSelection* sel, gpointer user_data)
     {
         gint idx = -1;
         gtk_tree_model_get(model, &iter, 0, &idx, -1);
-        if (idx >= 0 && idx < static_cast<gint>(priv->ben_rows.size()))
+        if (idx >= 0 && idx < static_cast<gint>(priv->state->ben_rows.size()))
         {
             priv->selected_ben_idx = idx;
-            const auto& b = priv->ben_rows[idx];
+            const auto& b = priv->state->ben_rows[idx];
             gtk_entry_set_text(priv->entry_ben_acct, b.account_name.c_str());
             gtk_entry_set_text(priv->entry_ben_val, b.approx_value.c_str());
             gtk_entry_set_text(priv->entry_ben_primary, b.primary_beneficiary.c_str());
@@ -1861,9 +1867,9 @@ on_ben_gnc_acct_changed(GtkComboBox*, gpointer user_data)
     std::string acct = get_selected_ben_gnc_acct(priv);
     if (acct.empty())
     {
-        if (priv->selected_ben_idx >= 0 && priv->selected_ben_idx < static_cast<gint>(priv->ben_rows.size()))
+        if (priv->selected_ben_idx >= 0 && priv->selected_ben_idx < static_cast<gint>(priv->state->ben_rows.size()))
         {
-            priv->ben_rows[priv->selected_ben_idx].linked_gnucash_acct.clear();
+            priv->state->ben_rows[priv->selected_ben_idx].linked_gnucash_acct.clear();
             refresh_ben_store(priv);
             save_estate_state(priv, true);
         }
@@ -1877,9 +1883,9 @@ on_ben_gnc_acct_changed(GtkComboBox*, gpointer user_data)
             std::string val_str = fmt_money_str(ac.balance);
             if (priv->entry_ben_val)
                 gtk_entry_set_text(priv->entry_ben_val, val_str.c_str());
-            if (priv->selected_ben_idx >= 0 && priv->selected_ben_idx < static_cast<gint>(priv->ben_rows.size()))
+            if (priv->selected_ben_idx >= 0 && priv->selected_ben_idx < static_cast<gint>(priv->state->ben_rows.size()))
             {
-                auto& b = priv->ben_rows[priv->selected_ben_idx];
+                auto& b = priv->state->ben_rows[priv->selected_ben_idx];
                 b.linked_gnucash_acct = acct;
                 b.approx_value = val_str;
                 refresh_ben_store(priv);
@@ -1896,9 +1902,9 @@ static void
 on_ben_update_clicked(GtkButton*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
-    if (priv->selected_ben_idx < 0 || priv->selected_ben_idx >= static_cast<gint>(priv->ben_rows.size()))
+    if (priv->selected_ben_idx < 0 || priv->selected_ben_idx >= static_cast<gint>(priv->state->ben_rows.size()))
         return;
-    auto& b = priv->ben_rows[priv->selected_ben_idx];
+    auto& b = priv->state->ben_rows[priv->selected_ben_idx];
     b.account_name = gtk_entry_get_text(priv->entry_ben_acct);
     b.approx_value = gtk_entry_get_text(priv->entry_ben_val);
     b.primary_beneficiary = gtk_entry_get_text(priv->entry_ben_primary);
@@ -1929,8 +1935,8 @@ on_ben_add_clicked(GtkButton*, gpointer user_data)
     b.notes = gtk_entry_get_text(priv->entry_ben_notes);
     b.linked_gnucash_acct = get_selected_ben_gnc_acct(priv);
     if (priv->entry_ben_doc) b.doc_path = gtk_entry_get_text(priv->entry_ben_doc);
-    priv->ben_rows.push_back(std::move(b));
-    priv->selected_ben_idx = static_cast<int>(priv->ben_rows.size()) - 1;
+    priv->state->ben_rows.push_back(std::move(b));
+    priv->selected_ben_idx = static_cast<int>(priv->state->ben_rows.size()) - 1;
     refresh_ben_store(priv);
     update_progress_bars_and_triggers(priv);
     save_estate_state(priv, true);
@@ -1942,9 +1948,9 @@ on_ben_browse_doc_clicked(GtkButton*, gpointer user_data)
     auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
     browse_and_set_doc_path(priv->entry_ben_doc, get_estate_parent_window(priv));
 
-    if (priv->selected_ben_idx >= 0 && priv->selected_ben_idx < static_cast<gint>(priv->ben_rows.size()) && priv->entry_ben_doc)
+    if (priv->selected_ben_idx >= 0 && priv->selected_ben_idx < static_cast<gint>(priv->state->ben_rows.size()) && priv->entry_ben_doc)
     {
-        priv->ben_rows[priv->selected_ben_idx].doc_path = gtk_entry_get_text(priv->entry_ben_doc);
+        priv->state->ben_rows[priv->selected_ben_idx].doc_path = gtk_entry_get_text(priv->entry_ben_doc);
         save_estate_state(priv, true);
     }
 }
@@ -1960,9 +1966,9 @@ static void
 on_ben_delete_clicked(GtkButton*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
-    if (priv->selected_ben_idx < 0 || priv->selected_ben_idx >= static_cast<gint>(priv->ben_rows.size()))
+    if (priv->selected_ben_idx < 0 || priv->selected_ben_idx >= static_cast<gint>(priv->state->ben_rows.size()))
         return;
-    priv->ben_rows.erase(priv->ben_rows.begin() + priv->selected_ben_idx);
+    priv->state->ben_rows.erase(priv->state->ben_rows.begin() + priv->selected_ben_idx);
     priv->selected_ben_idx = -1;
     refresh_ben_store(priv);
     update_progress_bars_and_triggers(priv);
@@ -1979,7 +1985,7 @@ on_ben_sync_book_clicked(GtkButton*, gpointer user_data)
     for (const auto& ac : accts)
         if (ac.is_leaf) total_assets += ac.balance;
 
-    for (auto& b : priv->ben_rows)
+    for (auto& b : priv->state->ben_rows)
     {
         if (b.linked_gnucash_acct.empty()) continue;
         for (const auto& ac : accts)
@@ -2018,9 +2024,9 @@ on_ice_toggle(GtkCellRendererToggle*, gchar* path_str, gpointer user_data)
     {
         gint idx = -1;
         gtk_tree_model_get(GTK_TREE_MODEL(priv->ice_store), &iter, 0, &idx, -1);
-        if (idx >= 0 && idx < static_cast<gint>(priv->ice_rows.size()))
+        if (idx >= 0 && idx < static_cast<gint>(priv->state->ice_rows.size()))
         {
-            priv->ice_rows[idx].verified = !priv->ice_rows[idx].verified;
+            priv->state->ice_rows[idx].verified = !priv->state->ice_rows[idx].verified;
             priv->selected_ice_idx = -1;
             refresh_ice_store(priv);
 
@@ -2041,10 +2047,10 @@ on_ice_selection_changed(GtkTreeSelection* sel, gpointer user_data)
     {
         gint idx = -1;
         gtk_tree_model_get(model, &iter, 0, &idx, -1);
-        if (idx >= 0 && idx < static_cast<gint>(priv->ice_rows.size()))
+        if (idx >= 0 && idx < static_cast<gint>(priv->state->ice_rows.size()))
         {
             priv->selected_ice_idx = idx;
-            const auto& r = priv->ice_rows[idx];
+            const auto& r = priv->state->ice_rows[idx];
             int cat = 0;
             if (r.category == "Insurance") cat = 1;
             else if (r.category == "Property/Tax") cat = 2;
@@ -2064,9 +2070,9 @@ static void
 on_ice_update_clicked(GtkButton*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
-    if (priv->selected_ice_idx < 0 || priv->selected_ice_idx >= static_cast<gint>(priv->ice_rows.size()))
+    if (priv->selected_ice_idx < 0 || priv->selected_ice_idx >= static_cast<gint>(priv->state->ice_rows.size()))
         return;
-    auto& r = priv->ice_rows[priv->selected_ice_idx];
+    auto& r = priv->state->ice_rows[priv->selected_ice_idx];
     gchar* c = gtk_combo_box_text_get_active_text(priv->combo_ice_cat);
     r.category = c ? c : "Financial";
     g_free(c);
@@ -2092,8 +2098,8 @@ on_ice_add_clicked(GtkButton*, gpointer user_data)
     r.account_policy_id = gtk_entry_get_text(priv->entry_ice_acct);
     r.recovery_location = gtk_entry_get_text(priv->entry_ice_recovery);
     r.notes = gtk_entry_get_text(priv->entry_ice_notes);
-    priv->ice_rows.push_back(std::move(r));
-    priv->selected_ice_idx = static_cast<int>(priv->ice_rows.size()) - 1;
+    priv->state->ice_rows.push_back(std::move(r));
+    priv->selected_ice_idx = static_cast<int>(priv->state->ice_rows.size()) - 1;
     refresh_ice_store(priv);
     update_progress_bars_and_triggers(priv);
     save_estate_state(priv, true);
@@ -2103,9 +2109,9 @@ static void
 on_ice_delete_clicked(GtkButton*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
-    if (priv->selected_ice_idx < 0 || priv->selected_ice_idx >= static_cast<gint>(priv->ice_rows.size()))
+    if (priv->selected_ice_idx < 0 || priv->selected_ice_idx >= static_cast<gint>(priv->state->ice_rows.size()))
         return;
-    priv->ice_rows.erase(priv->ice_rows.begin() + priv->selected_ice_idx);
+    priv->state->ice_rows.erase(priv->state->ice_rows.begin() + priv->selected_ice_idx);
     priv->selected_ice_idx = -1;
     refresh_ice_store(priv);
     update_progress_bars_and_triggers(priv);
@@ -2122,10 +2128,10 @@ on_contact_selection_changed(GtkTreeSelection* sel, gpointer user_data)
     {
         gint idx = -1;
         gtk_tree_model_get(model, &iter, 0, &idx, -1);
-        if (idx >= 0 && idx < static_cast<gint>(priv->contacts.size()))
+        if (idx >= 0 && idx < static_cast<gint>(priv->state->contacts.size()))
         {
             priv->selected_contact_idx = idx;
-            const auto& c = priv->contacts[idx];
+            const auto& c = priv->state->contacts[idx];
             gtk_entry_set_text(priv->entry_ct_role, c.role.c_str());
             gtk_entry_set_text(priv->entry_ct_name, c.name.c_str());
             gtk_entry_set_text(priv->entry_ct_firm, c.firm_org.c_str());
@@ -2140,9 +2146,9 @@ static void
 on_contact_update_clicked(GtkButton*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
-    if (priv->selected_contact_idx < 0 || priv->selected_contact_idx >= static_cast<gint>(priv->contacts.size()))
+    if (priv->selected_contact_idx < 0 || priv->selected_contact_idx >= static_cast<gint>(priv->state->contacts.size()))
         return;
-    auto& c = priv->contacts[priv->selected_contact_idx];
+    auto& c = priv->state->contacts[priv->selected_contact_idx];
     c.role = gtk_entry_get_text(priv->entry_ct_role);
     c.name = gtk_entry_get_text(priv->entry_ct_name);
     c.firm_org = gtk_entry_get_text(priv->entry_ct_firm);
@@ -2165,8 +2171,8 @@ on_contact_add_clicked(GtkButton*, gpointer user_data)
     c.phone = gtk_entry_get_text(priv->entry_ct_phone);
     c.email = gtk_entry_get_text(priv->entry_ct_email);
     c.notes = gtk_entry_get_text(priv->entry_ct_notes);
-    priv->contacts.push_back(std::move(c));
-    priv->selected_contact_idx = static_cast<int>(priv->contacts.size()) - 1;
+    priv->state->contacts.push_back(std::move(c));
+    priv->selected_contact_idx = static_cast<int>(priv->state->contacts.size()) - 1;
     refresh_contact_store(priv);
     save_estate_state(priv, true);
 }
@@ -2175,9 +2181,9 @@ static void
 on_contact_delete_clicked(GtkButton*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
-    if (priv->selected_contact_idx < 0 || priv->selected_contact_idx >= static_cast<gint>(priv->contacts.size()))
+    if (priv->selected_contact_idx < 0 || priv->selected_contact_idx >= static_cast<gint>(priv->state->contacts.size()))
         return;
-    priv->contacts.erase(priv->contacts.begin() + priv->selected_contact_idx);
+    priv->state->contacts.erase(priv->state->contacts.begin() + priv->selected_contact_idx);
     priv->selected_contact_idx = -1;
     refresh_contact_store(priv);
     save_estate_state(priv, true);
@@ -2274,7 +2280,7 @@ on_stamp_audit_clicked(GtkButton*, gpointer user_data)
     std::string today = today_iso_date();
     if (priv->entry_last_audit)
         gtk_entry_set_text(priv->entry_last_audit, today.c_str());
-    for (auto& b : priv->ben_rows)
+    for (auto& b : priv->state->ben_rows)
     {
         if (b.verified)
             b.last_verified_date = today;
@@ -2412,7 +2418,7 @@ on_export_html_clicked(GtkButton*, gpointer user_data)
 
             auto emit_sec = [&](int sec, const std::string& heading) {
                 f << "<h2>" << heading << "</h2><table><tr><th>Status</th><th>Item</th><th>Trigger / Due</th><th>Owner</th><th>Date</th><th>Details &amp; Document</th></tr>\n";
-                for (const auto& it : priv->items)
+                for (const auto& it : priv->state->items)
                 {
                     if (it.section != sec) continue;
                     f << "<tr><td class='" << (it.done ? "done" : "todo") << "'>"
@@ -2441,7 +2447,7 @@ on_export_html_clicked(GtkButton*, gpointer user_data)
 
                       f << "<h2>2. Account Titling &amp; Beneficiary Audit</h2><table>"
                         << "<tr><th>Verified</th><th>Account / Asset</th><th>Approx. Value</th><th>Primary</th><th>Contingent / Structure</th><th>Re-Check Trigger</th><th>Date</th><th>Notes / Doc</th></tr>\n";
-                      for (const auto& b : priv->ben_rows)
+                      for (const auto& b : priv->state->ben_rows)
                       {
                           f << "<tr><td class='" << (b.verified ? "done" : "todo") << "'>"
                             << (b.verified ? "&#x2714; Verified" : "&#x2610; Pending") << "</td>"
@@ -2463,7 +2469,7 @@ on_export_html_clicked(GtkButton*, gpointer user_data)
 
             f << "<h2>ICE &amp; Digital Continuity Directory</h2><table>"
               << "<tr><th>Verified</th><th>Category</th><th>Institution / Service</th><th>Account / Policy #</th><th>Recovery / Safe Location</th><th>Notes</th></tr>\n";
-            for (const auto& r : priv->ice_rows)
+            for (const auto& r : priv->state->ice_rows)
             {
                 f << "<tr><td class='" << (r.verified ? "done" : "todo") << "'>"
                   << (r.verified ? "&#x2714;" : "&#x2610;") << "</td>"
@@ -2477,7 +2483,7 @@ on_export_html_clicked(GtkButton*, gpointer user_data)
 
             f << "<h2>Fiduciary &amp; Key Contacts Roster</h2><table>"
               << "<tr><th>Role</th><th>Name</th><th>Firm / Org</th><th>Phone</th><th>Email</th><th>Notes</th></tr>\n";
-            for (const auto& c : priv->contacts)
+            for (const auto& c : priv->state->contacts)
             {
                 f << "<tr><td><strong>" << html_escape(c.role) << "</strong></td>"
                   << "<td>" << html_escape(c.name) << "</td>"
@@ -2536,7 +2542,7 @@ on_export_md_clicked(GtkButton*, gpointer user_data)
 
             auto emit_md_sec = [&](int sec, const std::string& heading) {
                 f << "## " << heading << "\n\n";
-                for (const auto& it : priv->items)
+                for (const auto& it : priv->state->items)
                 {
                     if (it.section != sec) continue;
                     f << "- [" << (it.done ? "x" : " ") << "] **" << it.title << "**"
@@ -2555,7 +2561,7 @@ on_export_md_clicked(GtkButton*, gpointer user_data)
             f << "## 2. Account Titling & Beneficiary Audit\n\n"
               << "| Account / Asset | Value | Primary | Contingent / Structure | Re-Check Trigger | Status |\n"
               << "| :--- | :--- | :--- | :--- | :--- | :---: |\n";
-            for (const auto& b : priv->ben_rows)
+            for (const auto& b : priv->state->ben_rows)
             {
                 f << "| " << md_escape_cell(b.account_name)
                   << " | " << md_escape_cell(b.approx_value)
@@ -2798,7 +2804,7 @@ build_estate_ai_summary(GncPluginPageEstatePrivate* priv)
        << " | Next Audit: " << gtk_entry_get_text(priv->entry_next_audit) << "\n\n";
 
     os << "Checklist Items:\n";
-    for (const auto& it : priv->items)
+    for (const auto& it : priv->state->items)
     {
         const char* sname = (it.section == SEC_LEGAL) ? "Legal"
                           : (it.section == SEC_TAX)   ? "Tax"
@@ -2810,9 +2816,9 @@ build_estate_ai_summary(GncPluginPageEstatePrivate* priv)
     }
 
     os << "\nBeneficiary & Asset Audit (anonymized — no account names, numbers, or personal names):\n";
-    for (size_t i = 0; i < priv->ben_rows.size(); ++i)
+    for (size_t i = 0; i < priv->state->ben_rows.size(); ++i)
     {
-        const auto& b = priv->ben_rows[i];
+        const auto& b = priv->state->ben_rows[i];
         bool stale = !b.verified || is_date_stale(b.last_verified_date);
         std::string lc_cont = b.contingent_structure;
         for (char& ch : lc_cont) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -2855,314 +2861,89 @@ append_estate_ai_response(GncPluginPageEstatePrivate* priv, const std::string& t
     gtk_text_buffer_insert(buf, &end, tok.c_str(), static_cast<gint>(tok.size()));
 }
 
-static void
-ensure_estate_soup(GncPluginPageEstatePrivate* priv)
+static gnc::owl::AiEndpointConfig
+read_estate_ai_config(GncPluginPageEstatePrivate* priv)
+
 {
-    if (!priv->soup_session)
+    gnc::owl::AiEndpointConfig cfg;
+    int p_idx = std::clamp(gtk_combo_box_get_active(GTK_COMBO_BOX(priv->combo_ai_provider)), 0, 2);
+    cfg.provider = static_cast<gnc::retirement::AiProvider>(p_idx);
+    cfg.base_url = priv->entry_ai_endpoint ? gtk_entry_get_text(priv->entry_ai_endpoint) : "";
+    cfg.model = priv->entry_ai_model ? gtk_entry_get_text(priv->entry_ai_model) : "";
+    cfg.api_key = priv->entry_ai_key ? gtk_entry_get_text(priv->entry_ai_key) : "";
+    if (cfg.api_key.empty())
     {
-        priv->soup_session = soup_session_new();
-        soup_session_set_timeout(priv->soup_session, 600);
-        soup_session_set_idle_timeout(priv->soup_session, 600);
+        const char* env_var = (cfg.provider == gnc::retirement::AiProvider::Gemini)
+            ? g_getenv("GEMINI_API_KEY")
+            : g_getenv("OPENAI_API_KEY");
+        if (env_var)
+            cfg.api_key = env_var;
     }
-}
 
-struct EstateAiCtx
-{
-    GWeakRef page_ref{};
-    GncPluginPageEstatePrivate* priv = nullptr;
-    gnc::retirement::AiProvider provider = gnc::retirement::AiProvider::Ollama;
-    GInputStream* stream = nullptr;
-    std::string line_buf;
-    std::string full_reply;
-    bool cleared_thinking = false;
-
-    EstateAiCtx(GncPluginPageEstate* page, GncPluginPageEstatePrivate* p_priv, gnc::retirement::AiProvider p) : priv(p_priv), provider(p)
+    cfg.request_cfg.max_tokens = 4096;
+    cfg.request_cfg.thinking_budget = -1;
+    std::string cfg_path = shared_ai_config_path();
+    GKeyFile* kf = g_key_file_new();
+    if (!cfg_path.empty() && g_key_file_load_from_file(kf, cfg_path.c_str(), G_KEY_FILE_NONE, nullptr))
     {
-        g_weak_ref_init(&page_ref, page);
-    }
-    ~EstateAiCtx()
-    {
-        if (stream) g_object_unref(stream);
-        g_weak_ref_clear(&page_ref);
-    }
-    EstateAiCtx(const EstateAiCtx&) = delete;
-    EstateAiCtx& operator=(const EstateAiCtx&) = delete;
-};
-
-static void
-finish_estate_ai_stream(std::unique_ptr<EstateAiCtx> ctx, const char* err_msg = nullptr)
-{
-    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
-    if (!page_obj) return;
-    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
-    auto* priv = ctx->priv;
-    if (!priv || !priv->root_widget) return;
-
-    if (priv->btn_ai_stop) gtk_widget_set_sensitive(priv->btn_ai_stop, FALSE);
-    if (err_msg)
-    {
-        if (!ctx->cleared_thinking)
-            set_estate_ai_response(priv, err_msg);
-        else
-            append_estate_ai_response(priv, std::string("\n\n[") + err_msg + "]");
-        if (priv->lbl_ai_status) gtk_label_set_text(priv->lbl_ai_status, err_msg);
-        return;
-    }
-    if (!ctx->line_buf.empty())
-    {
-        std::string tok = gnc::retirement::extract_ai_stream_line(ctx->provider, ctx->line_buf);
-        if (!tok.empty())
+        if (g_key_file_has_key(kf, "RetirementAI", "ai_max_tokens", nullptr))
+            cfg.request_cfg.max_tokens = std::clamp(g_key_file_get_integer(kf, "RetirementAI", "ai_max_tokens", nullptr), 256, 65536);
+        if (cfg.provider == gnc::retirement::AiProvider::Gemini &&
+            g_key_file_has_key(kf, "RetirementAI", "ai_thinking_preset", nullptr))
         {
-            if (!ctx->cleared_thinking) { set_estate_ai_response(priv, ""); ctx->cleared_thinking = true; }
-            ctx->full_reply += tok;
-            append_estate_ai_response(priv, tok);
+            static const int kBudgets[] = { -1, 0, 1024, 8192, 24576 };
+            int ti = std::clamp(g_key_file_get_integer(kf, "RetirementAI", "ai_thinking_preset", nullptr), 0, 4);
+            cfg.request_cfg.thinking_budget = kBudgets[ti];
         }
     }
-    if (ctx->full_reply.empty())
-        set_estate_ai_response(priv, "No response tokens received from provider.");
-    if (priv->lbl_ai_status) gtk_label_set_text(priv->lbl_ai_status, _("Done."));
-}
-
-static void
-on_estate_ai_stream_read(GObject* source, GAsyncResult* res, gpointer user_data)
-{
-    std::unique_ptr<EstateAiCtx> ctx(static_cast<EstateAiCtx*>(user_data));
-    GError* err = nullptr;
-    GBytes* bytes = g_input_stream_read_bytes_finish(G_INPUT_STREAM(source), res, &err);
-    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
-    if (!page_obj)
-    {
-        if (bytes) g_bytes_unref(bytes);
-        if (err) g_error_free(err);
-        return;
-    }
-    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
-    auto* priv = ctx->priv;
-    if (!priv || !priv->root_widget)
-    {
-        if (bytes) g_bytes_unref(bytes);
-        if (err) g_error_free(err);
-        return;
-    }
-
-    if (!bytes)
-    {
-        std::string msg = std::string("Stream failed: ") + (err ? err->message : "Unknown error");
-        if (err) g_error_free(err);
-        finish_estate_ai_stream(std::move(ctx), msg.c_str());
-        return;
-    }
-    gsize len = 0;
-    const char* raw = static_cast<const char*>(g_bytes_get_data(bytes, &len));
-    if (len == 0)
-    {
-        g_bytes_unref(bytes);
-        finish_estate_ai_stream(std::move(ctx));
-        return;
-    }
-    ctx->line_buf.append(raw, len);
-    g_bytes_unref(bytes);
-
-    size_t nl = 0;
-    while ((nl = ctx->line_buf.find('\n')) != std::string::npos)
-    {
-        std::string line = ctx->line_buf.substr(0, nl);
-        ctx->line_buf.erase(0, nl + 1);
-        std::string tok = gnc::retirement::extract_ai_stream_line(ctx->provider, line);
-        if (!tok.empty())
-        {
-            if (!ctx->cleared_thinking)
-            {
-                set_estate_ai_response(priv, "");
-                ctx->cleared_thinking = true;
-                if (priv->lbl_ai_status) gtk_label_set_text(priv->lbl_ai_status, _("Streaming response..."));
-            }
-            ctx->full_reply += tok;
-            append_estate_ai_response(priv, tok);
-        }
-    }
-    GInputStream* stream = ctx->stream;
-    g_input_stream_read_bytes_async(stream, 4096, G_PRIORITY_DEFAULT,
-                                    priv->ai_cancel, on_estate_ai_stream_read, ctx.release());
-}
-
-static void
-on_estate_ai_send_opened(GObject* source, GAsyncResult* res, gpointer user_data)
-{
-    std::unique_ptr<EstateAiCtx> ctx(static_cast<EstateAiCtx*>(user_data));
-    GError* err = nullptr;
-    GInputStream* in_stream = soup_session_send_finish(SOUP_SESSION(source), res, &err);
-    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
-    if (!page_obj)
-    {
-        if (in_stream) g_object_unref(in_stream);
-        if (err) g_error_free(err);
-        return;
-    }
-    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
-    auto* priv = ctx->priv;
-    if (!priv || !priv->root_widget)
-    {
-        if (in_stream) g_object_unref(in_stream);
-        if (err) g_error_free(err);
-        return;
-    }
-
-    if (!in_stream)
-    {
-        std::string msg = std::string("Request failed: ") + (err ? err->message : "Unknown network error");
-        if (err) g_error_free(err);
-        finish_estate_ai_stream(std::move(ctx), msg.c_str());
-        return;
-    }
-    SoupMessage* msg = soup_session_get_async_result_message(SOUP_SESSION(source), res);
-    guint status = msg ? soup_message_get_status(msg) : 0;
-    if (status == 404 && ctx->provider == gnc::retirement::AiProvider::Ollama)
-    {
-        g_object_unref(in_stream);
-        finish_estate_ai_stream(std::move(ctx), "Model not found on Ollama (HTTP 404). Click 'Refresh Models'.");
-        return;
-    }
-    ctx->stream = in_stream;
-    g_input_stream_read_bytes_async(in_stream, 4096, G_PRIORITY_DEFAULT,
-                                    priv->ai_cancel, on_estate_ai_stream_read, ctx.release());
-}
-
-static void
-on_estate_ai_gemini_finished(GObject* source, GAsyncResult* res, gpointer user_data)
-{
-    std::unique_ptr<EstateAiCtx> ctx(static_cast<EstateAiCtx*>(user_data));
-    GError* err = nullptr;
-    GBytes* bytes = soup_session_send_and_read_finish(SOUP_SESSION(source), res, &err);
-    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
-    if (!page_obj)
-    {
-        if (bytes) g_bytes_unref(bytes);
-        if (err) g_error_free(err);
-        return;
-    }
-    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
-    auto* priv = ctx->priv;
-    if (!priv || !priv->root_widget)
-    {
-        if (bytes) g_bytes_unref(bytes);
-        if (err) g_error_free(err);
-        return;
-    }
-
-    if (priv->btn_ai_stop) gtk_widget_set_sensitive(priv->btn_ai_stop, FALSE);
-    if (!bytes)
-    {
-        std::string msg = std::string("Request failed: ") + (err ? err->message : "Unknown network error");
-        if (err) g_error_free(err);
-        set_estate_ai_response(priv, msg);
-        if (priv->lbl_ai_status) gtk_label_set_text(priv->lbl_ai_status, msg.c_str());
-        return;
-    }
-    gsize len = 0;
-    const char* raw = static_cast<const char*>(g_bytes_get_data(bytes, &len));
-    std::string resp_str(raw ? raw : "", len);
-    g_bytes_unref(bytes);
-    std::string reply = gnc::retirement::extract_ai_response_text(ctx->provider, resp_str);
-    set_estate_ai_response(priv, reply);
-    if (priv->lbl_ai_status) gtk_label_set_text(priv->lbl_ai_status, _("Done."));
-}
-
-static void
-on_estate_ai_models_finished(GObject* source, GAsyncResult* res, gpointer user_data)
-{
-    std::unique_ptr<EstateAiCtx> ctx(static_cast<EstateAiCtx*>(user_data));
-    GError* err = nullptr;
-    GBytes* bytes = soup_session_send_and_read_finish(SOUP_SESSION(source), res, &err);
-    GObject* page_obj = static_cast<GObject*>(g_weak_ref_get(&ctx->page_ref));
-    if (!page_obj)
-    {
-        if (bytes) g_bytes_unref(bytes);
-        if (err) g_error_free(err);
-        return;
-    }
-    struct ObjUnref { GObject* o; ~ObjUnref() { if (o) g_object_unref(o); } } guard{page_obj};
-    auto* priv = ctx->priv;
-    if (!priv || !priv->root_widget)
-    {
-        if (bytes) g_bytes_unref(bytes);
-        if (err) g_error_free(err);
-        return;
-    }
-
-    if (!bytes)
-    {
-        std::string msg = std::string("Model list failed: ") + (err ? err->message : "Unknown error");
-        if (err) g_error_free(err);
-        if (priv->lbl_ai_status) gtk_label_set_text(priv->lbl_ai_status, msg.c_str());
-        return;
-    }
-    gsize len = 0;
-    const char* raw = static_cast<const char*>(g_bytes_get_data(bytes, &len));
-    std::string resp_str(raw ? raw : "", len);
-    g_bytes_unref(bytes);
-    auto models = gnc::retirement::extract_ai_models_list(ctx->provider, resp_str);
-    if (models.empty())
-    {
-        if (priv->lbl_ai_status) gtk_label_set_text(priv->lbl_ai_status, _("No models returned by provider."));
-        return;
-    }
-    populate_estate_ai_models(priv, models);
-    save_shared_ai_config(priv);
-    if (priv->lbl_ai_status)
-    {
-        std::string st = "Loaded " + std::to_string(models.size()) + " models.";
-        gtk_label_set_text(priv->lbl_ai_status, st.c_str());
-    }
+    g_key_file_free(kf);
+    return cfg;
 }
 
 static void
 on_estate_ai_refresh_models(GtkButton*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
-    ensure_estate_soup(priv);
-    int p_idx = std::clamp(gtk_combo_box_get_active(GTK_COMBO_BOX(priv->combo_ai_provider)), 0, 2);
-    auto provider = static_cast<gnc::retirement::AiProvider>(p_idx);
-    std::string endpoint = gtk_entry_get_text(priv->entry_ai_endpoint);
-    std::string api_key = gtk_entry_get_text(priv->entry_ai_key);
-    if (api_key.empty())
-    {
-        const char* env_var = (provider == gnc::retirement::AiProvider::Gemini) ? g_getenv("GEMINI_API_KEY") : g_getenv("OPENAI_API_KEY");
-        if (env_var) api_key = env_var;
-    }
-    std::string url;
-    if (provider == gnc::retirement::AiProvider::Ollama)
-    {
-        size_t pos = endpoint.find("/api/");
-        url = (pos != std::string::npos ? endpoint.substr(0, pos) : endpoint) + "/api/tags";
-    }
-    else if (provider == gnc::retirement::AiProvider::Gemini)
-    {
-        if (api_key.empty()) { if (priv->lbl_ai_status) gtk_label_set_text(priv->lbl_ai_status, _("Enter Gemini API key first.")); return; }
-        url = "https://generativelanguage.googleapis.com/v1beta/models";
-    }
-    else
-    {
-        size_t pos = endpoint.find("/chat/completions");
-        url = (pos != std::string::npos ? endpoint.substr(0, pos) : endpoint) + "/models";
-    }
-    SoupMessage* msg = soup_message_new("GET", url.c_str());
-    if (!msg) return;
-    if (provider == gnc::retirement::AiProvider::Gemini)
-        soup_message_headers_append(soup_message_get_request_headers(msg), "x-goog-api-key", api_key.c_str());
-    else if (provider == gnc::retirement::AiProvider::OpenAICompatible && !api_key.empty())
-        soup_message_headers_append(soup_message_get_request_headers(msg), "Authorization", ("Bearer " + api_key).c_str());
-    if (priv->lbl_ai_status) gtk_label_set_text(priv->lbl_ai_status, _("Fetching models..."));
-    if (priv->ai_models_cancel)
-    {
-        g_cancellable_cancel(priv->ai_models_cancel);
-        g_object_unref(priv->ai_models_cancel);
-    }
-    priv->ai_models_cancel = g_cancellable_new();
-    auto* ctx = new EstateAiCtx(priv->owner_page, priv, provider);
-    soup_session_send_and_read_async(priv->soup_session, msg, G_PRIORITY_DEFAULT, priv->ai_models_cancel, on_estate_ai_models_finished, ctx);
+    if (!priv || !priv->state)
+        return;
 
-    g_object_unref(msg);
+    auto cfg = read_estate_ai_config(priv);
+    if (cfg.provider == gnc::retirement::AiProvider::Gemini && cfg.api_key.empty())
+    {
+        if (priv->lbl_ai_status)
+            gtk_label_set_text(priv->lbl_ai_status, _("Enter Gemini API key first."));
+        return;
+    }
+
+    if (priv->lbl_ai_status)
+        gtk_label_set_text(priv->lbl_ai_status, _("Fetching models..."));
+
+    priv->state->ai_client.fetch_models(
+        cfg,
+        [priv](std::vector<std::string> models, std::string error) {
+            if (!priv->root_widget)
+                return;
+            if (!error.empty())
+            {
+                std::string msg = "Model list failed: " + error;
+                if (priv->lbl_ai_status)
+                    gtk_label_set_text(priv->lbl_ai_status, msg.c_str());
+                return;
+            }
+            if (models.empty())
+            {
+                if (priv->lbl_ai_status)
+                    gtk_label_set_text(priv->lbl_ai_status, _("No models returned by provider."));
+                return;
+            }
+            populate_estate_ai_models(priv, models);
+            save_shared_ai_config(priv);
+            if (priv->lbl_ai_status)
+            {
+                std::string st = "Loaded " + std::to_string(models.size()) + " models.";
+                gtk_label_set_text(priv->lbl_ai_status, st.c_str());
+            }
+        });
 }
 
 static void
@@ -3187,95 +2968,85 @@ static void
 on_estate_ai_stop(GtkButton*, gpointer user_data)
 {
     auto* priv = static_cast<GncPluginPageEstatePrivate*>(user_data);
-    if (priv->ai_cancel) g_cancellable_cancel(priv->ai_cancel);
+    if (!priv || !priv->state)
+        return;
+    priv->state->ai_client.cancel_stream();
+    if (priv->btn_ai_stop)
+        gtk_widget_set_sensitive(priv->btn_ai_stop, FALSE);
+    if (priv->lbl_ai_status)
+        gtk_label_set_text(priv->lbl_ai_status, _("Stopped."));
 }
 
 static void
 send_estate_ai_prompt(GncPluginPageEstatePrivate* priv, const std::string& question)
 {
+    if (!priv || !priv->state)
+        return;
     save_shared_ai_config(priv);
-    ensure_estate_soup(priv);
-    if (priv->ai_cancel) { g_cancellable_cancel(priv->ai_cancel); g_object_unref(priv->ai_cancel); }
-    priv->ai_cancel = g_cancellable_new();
 
-    int p_idx = std::clamp(gtk_combo_box_get_active(GTK_COMBO_BOX(priv->combo_ai_provider)), 0, 2);
-    auto provider = static_cast<gnc::retirement::AiProvider>(p_idx);
-    std::string endpoint = gtk_entry_get_text(priv->entry_ai_endpoint);
-    std::string model = gtk_entry_get_text(priv->entry_ai_model);
-    std::string api_key = gtk_entry_get_text(priv->entry_ai_key);
-    if (api_key.empty())
-    {
-        const char* env_var = (provider == gnc::retirement::AiProvider::Gemini) ? g_getenv("GEMINI_API_KEY") : g_getenv("OPENAI_API_KEY");
-        if (env_var) api_key = env_var;
-    }
-    if (provider != gnc::retirement::AiProvider::Ollama && api_key.empty())
+    auto cfg = read_estate_ai_config(priv);
+    if (cfg.provider != gnc::retirement::AiProvider::Ollama && cfg.api_key.empty())
     {
         set_estate_ai_response(priv, "Please enter an API key (or set GEMINI_API_KEY / OPENAI_API_KEY), or switch Provider to Local Ollama.");
         return;
     }
 
-    std::string url = endpoint;
-    if (provider == gnc::retirement::AiProvider::Ollama)
-    {
-        size_t gp = url.find("/api/generate");
-        if (gp != std::string::npos) url.replace(gp, 13, "/api/chat");
-    }
-    else if (provider == gnc::retirement::AiProvider::Gemini && endpoint.find(":generateContent") == std::string::npos)
-    {
-        if (!url.empty() && url.back() == '/') url.pop_back();
-        url += "/models/" + model + ":generateContent";
-    }
-
     std::string sys_prompt = read_text_view(priv->tv_ai_system);
-    if (sys_prompt.empty()) sys_prompt = estate_ai_default_system_prompt();
+    if (sys_prompt.empty())
+        sys_prompt = estate_ai_default_system_prompt();
     std::string full_prompt = build_estate_ai_summary(priv) + "\nQuestion: " + question;
-    const bool use_stream = (provider != gnc::retirement::AiProvider::Gemini);
-    // Load saved max_tokens and Gemini thinking_budget from shared retirement-ai.conf
-    gnc::retirement::AiConfig ai_cfg;
-    ai_cfg.max_tokens = 4096;
-    ai_cfg.thinking_budget = -1;
+
+    if (priv->btn_ai_stop)
+        gtk_widget_set_sensitive(priv->btn_ai_stop, TRUE);
+    if (priv->lbl_ai_status)
+        gtk_label_set_text(priv->lbl_ai_status, _("Streaming response..."));
+    set_estate_ai_response(priv, "Thinking (streaming tokens)...");
+
+    struct StreamState
     {
-        std::string cfg = shared_ai_config_path();
-        GKeyFile* kf = g_key_file_new();
-        if (!cfg.empty() && g_key_file_load_from_file(kf, cfg.c_str(), G_KEY_FILE_NONE, nullptr))
+        std::string full_reply;
+        bool cleared_thinking = false;
+    };
+    auto st = std::make_shared<StreamState>();
+
+    gnc::owl::AiStreamCallbacks cbs;
+    cbs.on_token = [priv, st](const std::string& tok) {
+        if (!priv->root_widget)
+            return;
+        if (!st->cleared_thinking)
         {
-            if (g_key_file_has_key(kf, "RetirementAI", "ai_max_tokens", nullptr))
-                ai_cfg.max_tokens = std::clamp(g_key_file_get_integer(kf, "RetirementAI", "ai_max_tokens", nullptr), 256, 65536);
-            if (provider == gnc::retirement::AiProvider::Gemini &&
-                g_key_file_has_key(kf, "RetirementAI", "ai_thinking_preset", nullptr))
-            {
-                static const int kBudgets[] = { -1, 0, 1024, 8192, 24576 };
-                int ti = std::clamp(g_key_file_get_integer(kf, "RetirementAI", "ai_thinking_preset", nullptr), 0, 4);
-                ai_cfg.thinking_budget = kBudgets[ti];
-            }
+            set_estate_ai_response(priv, "");
+            st->cleared_thinking = true;
+            if (priv->lbl_ai_status)
+                gtk_label_set_text(priv->lbl_ai_status, _("Streaming response..."));
         }
-        g_key_file_free(kf);
-    }
-    std::string body = gnc::retirement::build_ai_request_json(provider, model, sys_prompt, full_prompt, use_stream, ai_cfg);
+        st->full_reply += tok;
+        append_estate_ai_response(priv, tok);
+    };
+    cbs.on_error = [priv, st](const std::string& err_msg) {
+        if (!priv->root_widget)
+            return;
+        if (priv->btn_ai_stop)
+            gtk_widget_set_sensitive(priv->btn_ai_stop, FALSE);
+        if (!st->cleared_thinking)
+            set_estate_ai_response(priv, err_msg);
+        else
+            append_estate_ai_response(priv, "\n\n[" + err_msg + "]");
+        if (priv->lbl_ai_status)
+            gtk_label_set_text(priv->lbl_ai_status, err_msg.c_str());
+    };
+    cbs.on_done = [priv, st]() {
+        if (!priv->root_widget)
+            return;
+        if (priv->btn_ai_stop)
+            gtk_widget_set_sensitive(priv->btn_ai_stop, FALSE);
+        if (st->full_reply.empty())
+            set_estate_ai_response(priv, "No response tokens received from provider.");
+        if (priv->lbl_ai_status)
+            gtk_label_set_text(priv->lbl_ai_status, _("Done."));
+    };
 
-
-    SoupMessage* msg = soup_message_new("POST", url.c_str());
-    if (!msg) { set_estate_ai_response(priv, "Invalid endpoint URL: " + url); return; }
-    if (provider == gnc::retirement::AiProvider::Gemini)
-        soup_message_headers_append(soup_message_get_request_headers(msg), "x-goog-api-key", api_key.c_str());
-    else if (provider == gnc::retirement::AiProvider::OpenAICompatible && !api_key.empty())
-        soup_message_headers_append(soup_message_get_request_headers(msg), "Authorization", ("Bearer " + api_key).c_str());
-
-    GBytes* req_bytes = g_bytes_new(body.data(), body.size());
-    soup_message_set_request_body_from_bytes(msg, "application/json", req_bytes);
-    g_bytes_unref(req_bytes);
-
-    if (priv->btn_ai_stop) gtk_widget_set_sensitive(priv->btn_ai_stop, TRUE);
-    if (priv->lbl_ai_status) gtk_label_set_text(priv->lbl_ai_status, use_stream ? _("Streaming response...") : _("Contacting Gemini..."));
-    set_estate_ai_response(priv, use_stream ? "Thinking (streaming tokens)..." : "Thinking...");
-
-    auto* ctx = new EstateAiCtx(priv->owner_page, priv, provider);
-    if (use_stream)
-
-        soup_session_send_async(priv->soup_session, msg, G_PRIORITY_DEFAULT, priv->ai_cancel, on_estate_ai_send_opened, ctx);
-    else
-        soup_session_send_and_read_async(priv->soup_session, msg, G_PRIORITY_DEFAULT, priv->ai_cancel, on_estate_ai_gemini_finished, ctx);
-    g_object_unref(msg);
+    priv->state->ai_client.start_stream(cfg, sys_prompt, full_prompt, std::move(cbs));
 }
 
 static void
@@ -3694,12 +3465,7 @@ gnc_plugin_page_estate_init(GncPluginPageEstate* page)
 {
     auto priv = GNC_PLUGIN_PAGE_ESTATE_GET_PRIVATE(page);
     priv->owner_page = page;
-    new (&priv->items) std::vector<EstateChecklistItem>();
-
-    new (&priv->ben_rows) std::vector<BeneficiaryAuditRow>();
-    new (&priv->ice_rows) std::vector<IceDirectoryRow>();
-    new (&priv->contacts) std::vector<FiduciaryContact>();
-
+    priv->state = new EstatePageState();
     gnc_plugin_page_add_book(GNC_PLUGIN_PAGE(page), gnc_get_current_book());
 }
 
@@ -3709,12 +3475,11 @@ gnc_plugin_page_estate_finalize(GObject* object)
     g_return_if_fail(GNC_IS_PLUGIN_PAGE_ESTATE(object));
     auto page = GNC_PLUGIN_PAGE_ESTATE(object);
     auto priv = GNC_PLUGIN_PAGE_ESTATE_GET_PRIVATE(page);
-    priv->items.~vector();
-    priv->ben_rows.~vector();
-    priv->ice_rows.~vector();
-    priv->contacts.~vector();
+    delete priv->state;
+    priv->state = nullptr;
     G_OBJECT_CLASS(gnc_plugin_page_estate_parent_class)->finalize(object);
 }
+
 
 static GtkWidget*
 gnc_plugin_page_estate_create_widget(GncPluginPage* plugin_page)
@@ -4297,24 +4062,9 @@ gnc_plugin_page_estate_destroy_widget(GncPluginPage* plugin_page)
             priv->save_timer_id = 0;
         }
         save_estate_state(priv, true);
-        if (priv->ai_cancel)
-        {
-            g_cancellable_cancel(priv->ai_cancel);
-            g_object_unref(priv->ai_cancel);
-            priv->ai_cancel = nullptr;
-        }
-        if (priv->ai_models_cancel)
-        {
-            g_cancellable_cancel(priv->ai_models_cancel);
-            g_object_unref(priv->ai_models_cancel);
-            priv->ai_models_cancel = nullptr;
-        }
+        if (priv->state)
+            priv->state->ai_client.cancel_all();
 
-        if (priv->soup_session)
-        {
-            g_object_unref(priv->soup_session);
-            priv->soup_session = nullptr;
-        }
         for (int s = 0; s < 3; ++s)
         {
             if (priv->sec_tabs[s].store)
