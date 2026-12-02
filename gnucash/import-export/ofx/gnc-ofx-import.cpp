@@ -50,13 +50,19 @@
 #include "gnc-prefs.h"
 #include "gnc-ui.h"
 #include "gnc-window.h"
+#include "gnc-component-manager.h"
 #include "dialog-account.h"
 #include "dialog-utils.h"
 #include "window-reconcile.h"
 
+#include <gio/gio.h>
+#include <optional>
 #include <string>
 #include <sstream>
 #include <unordered_map>
+#include <variant>
+#include <vector>
+
 
 #define GNC_PREFS_GROUP "dialogs.import.ofx"
 #define GNC_PREF_AUTO_COMMODITY "auto-create-commodity"
@@ -1291,105 +1297,46 @@ make_date_amount_key (const Split* split)
     return ss.str();
 }
 
-static void
-runMatcher (ofx_info* info, char * selected_filename, gboolean go_to_next_file)
+struct OfxMatchIdleState
 {
+    ofx_info* info = nullptr;
+    std::string selected_filename;
+    GList* cursor = nullptr;
+    GList* trans_list_remain = nullptr;
+    std::unordered_map<std::string, Account*> trans_map;
+    guint total = 0;
+    guint processed = 0;
+    GWeakRef parent_ref{};
+
+    OfxMatchIdleState(ofx_info* i, const char* fn)
+        : info(i), selected_filename(fn ? fn : ""),
+          cursor(i ? i->trans_list : nullptr),
+          total(i ? g_list_length(i->trans_list) : 0)
+    {
+        g_weak_ref_init(&parent_ref, (i && i->parent) ? G_OBJECT(i->parent) : nullptr);
+    }
+
+    ~OfxMatchIdleState()
+    {
+        g_weak_ref_clear(&parent_ref);
+    }
+};
+
+static void
+finish_run_matcher (OfxMatchIdleState* st)
+{
+    ofx_info* info = st->info;
     GtkWindow *parent = info->parent;
-    GList* trans_list_remain = NULL;
-    std::unordered_map <std::string,Account*> trans_map;
-
-    /* If we have multiple accounts in the ofx file, we need to
-     * avoid processing transfers between accounts together because this will
-     * create duplicate entries.
-     */
-    info->num_trans_processed = 0;
-
-    struct UiPumpGuard
+    if (parent)
     {
-        GtkWidget* parent_w;
-        explicit UiPumpGuard(GtkWindow* w) : parent_w(w ? GTK_WIDGET(w) : nullptr)
-        {
-            if (parent_w)
-            {
-                gnc_set_busy_cursor (parent_w, TRUE);
-                gtk_widget_set_sensitive (parent_w, FALSE);
-            }
-        }
-        ~UiPumpGuard()
-        {
-            if (parent_w)
-            {
-                gtk_widget_set_sensitive (parent_w, TRUE);
-                gnc_unset_busy_cursor (parent_w);
-            }
-        }
-    };
-
-    {
-        UiPumpGuard guard(parent);
-        const guint total = g_list_length (info->trans_list);
-        guint processed = 0;
-        gint64 last_pump_us = g_get_monotonic_time ();
-        gnc_window_show_progress (_("Matching imported transactions…"), 0.0);
-        while (gtk_events_pending ())
-            gtk_main_iteration ();
-
-        // Add transactions, but verify that there isn't one that was
-        // already added with identical amounts and date, and a different
-        // account. To do that, create a hash table whose key is a hash of
-        // amount and date, and whose value is the account in which they
-        // appear.
-        for(GList* node = info->trans_list; node; node=node->next)
-        {
-            auto trans = static_cast<Transaction*>(node->data);
-            Split* split = xaccTransGetSplit (trans, 0);
-            Account* account = xaccSplitGetAccount (split);
-            auto date_amount_key = make_date_amount_key (split);
-
-            auto it = trans_map.find (date_amount_key);
-            if (it != trans_map.end() && it->second != account)
-            {
-                if (qof_log_check (G_LOG_DOMAIN, QOF_LOG_DEBUG))
-                {
-                    // There is a transaction with identical amounts and
-                    // dates, but a different account. That's a potential
-                    // transfer so process this transaction in a later call.
-                    gchar *name1 = gnc_account_get_full_name (account);
-                    gchar *name2 = gnc_account_get_full_name (it->second);
-                    gchar *amtstr = gnc_numeric_to_string (xaccSplitGetAmount (split));
-                    gchar *datestr = qof_print_date (xaccTransGetDate (trans));
-                    DEBUG ("Potential transfer %s %s %s %s\n", name1, name2, amtstr, datestr);
-                    g_free (name1);
-                    g_free (name2);
-                    g_free (amtstr);
-                    g_free (datestr);
-                }
-                trans_list_remain = g_list_prepend (trans_list_remain, trans);
-            }
-            else
-            {
-                trans_map[date_amount_key] = account;
-                gnc_gen_trans_list_add_trans (info->gnc_ofx_importer_gui, trans);
-                info->num_trans_processed ++;
-            }
-
-            ++processed;
-            const gint64 now_us = g_get_monotonic_time ();
-            if (now_us - last_pump_us >= 100000)
-            {
-                const double pct = total ? (100.0 * processed / total) : 100.0;
-                gnc_window_show_progress (_("Matching imported transactions…"), pct);
-                while (gtk_events_pending ())
-                    gtk_main_iteration ();
-                last_pump_us = g_get_monotonic_time ();
-            }
-        }
+        gtk_widget_set_sensitive (GTK_WIDGET(parent), TRUE);
+        gnc_unset_busy_cursor (GTK_WIDGET(parent));
     }
 
     g_list_free (info->trans_list);
-    info->trans_list = g_list_reverse (trans_list_remain);
+    info->trans_list = g_list_reverse (st->trans_list_remain);
     DEBUG("%d transactions remaining to process in file %s\n", g_list_length (info->trans_list),
-          selected_filename);
+          st->selected_filename.c_str());
 
     gnc_window_show_progress (nullptr, -1);
 
@@ -1400,7 +1347,7 @@ runMatcher (ofx_info* info, char * selected_filename, gboolean go_to_next_file)
         if (info->num_trans_processed)
         {
             gnc_info_dialog (parent, _("While importing transactions from OFX file '%s' found %d previously imported transactions, no new transactions."),
-                             selected_filename,
+                             st->selected_filename.c_str(),
                              info->num_trans_processed);
             // This is required to ensure we don't mistakenly assume the user canceled.
             info->response = GTK_RESPONSE_OK;
@@ -1408,6 +1355,7 @@ runMatcher (ofx_info* info, char * selected_filename, gboolean go_to_next_file)
             return;
         }
     }
+
     else
     {
         /* Show the match dialog and connect to the "destroy" signal
@@ -1445,11 +1393,215 @@ runMatcher (ofx_info* info, char * selected_filename, gboolean go_to_next_file)
     }
 }
 
+static gboolean
+ofx_match_idle_cb (gpointer user_data)
+{
+    auto* st = static_cast<OfxMatchIdleState*>(user_data);
+    auto* parent_w = static_cast<GtkWidget*>(g_weak_ref_get(&st->parent_ref));
+    if (!parent_w)
+    {
+        g_list_free (st->trans_list_remain);
+        g_list_free (st->info->trans_list);
+        st->info->trans_list = nullptr;
+        gnc_window_show_progress (nullptr, -1);
+        delete st;
+        return G_SOURCE_REMOVE;
+    }
+    g_object_unref(parent_w);
+
+    constexpr int kChunkSize = 25;
+    int count = 0;
+    gnc_suspend_gui_refresh ();
+    while (st->cursor && count < kChunkSize)
+    {
+        auto trans = static_cast<Transaction*>(st->cursor->data);
+        Split* split = xaccTransGetSplit (trans, 0);
+        Account* account = xaccSplitGetAccount (split);
+        auto date_amount_key = make_date_amount_key (split);
+
+        auto it = st->trans_map.find (date_amount_key);
+        if (it != st->trans_map.end() && it->second != account)
+        {
+            if (qof_log_check (G_LOG_DOMAIN, QOF_LOG_DEBUG))
+            {
+                gchar *name1 = gnc_account_get_full_name (account);
+                gchar *name2 = gnc_account_get_full_name (it->second);
+                gchar *amtstr = gnc_numeric_to_string (xaccSplitGetAmount (split));
+                gchar *datestr = qof_print_date (xaccTransGetDate (trans));
+                DEBUG ("Potential transfer %s %s %s %s\n", name1, name2, amtstr, datestr);
+                g_free (name1);
+                g_free (name2);
+                g_free (amtstr);
+                g_free (datestr);
+            }
+            st->trans_list_remain = g_list_prepend (st->trans_list_remain, trans);
+        }
+        else
+        {
+            st->trans_map[date_amount_key] = account;
+            gnc_gen_trans_list_add_trans (st->info->gnc_ofx_importer_gui, trans);
+            st->info->num_trans_processed ++;
+        }
+
+        st->cursor = st->cursor->next;
+        ++st->processed;
+        ++count;
+    }
+    gnc_resume_gui_refresh ();
+
+    if (st->cursor)
+    {
+        const double pct = st->total ? (100.0 * st->processed / st->total) : 100.0;
+        gnc_window_show_progress (_("Matching imported transactions…"), pct);
+        return G_SOURCE_CONTINUE;
+    }
+
+    finish_run_matcher (st);
+    delete st;
+    return G_SOURCE_REMOVE;
+}
+
+static void
+runMatcher (ofx_info* info, char * selected_filename, gboolean /*go_to_next_file*/)
+{
+    /* If we have multiple accounts in the ofx file, we need to
+     * avoid processing transfers between accounts together because this will
+     * create duplicate entries.
+     */
+    info->num_trans_processed = 0;
+    auto* st = new OfxMatchIdleState(info, selected_filename);
+    if (info->parent)
+    {
+        gnc_set_busy_cursor (GTK_WIDGET(info->parent), TRUE);
+        gtk_widget_set_sensitive (GTK_WIDGET(info->parent), FALSE);
+    }
+    gnc_window_show_progress (_("Matching imported transactions…"), 0.0);
+    g_idle_add (ofx_match_idle_cb, st);
+}
+
+struct OfxTxRecord
+{
+    OfxTransactionData tx{};
+    std::optional<OfxAccountData> account_copy;
+    std::optional<OfxSecurityData> security_copy;
+};
+
+using OfxParsedEvent = std::variant<
+    OfxSecurityData,
+    OfxAccountData,
+    OfxStatementData,
+    OfxTxRecord>;
+
+struct OfxParseTaskData
+{
+    ofx_info* info = nullptr;
+    std::string selected_filename;
+    std::vector<OfxParsedEvent> events;
+    GWeakRef parent_ref{};
+
+    OfxParseTaskData(ofx_info* i, std::string fn)
+        : info(i), selected_filename(std::move(fn))
+    {
+        g_weak_ref_init(&parent_ref, (i && i->parent) ? G_OBJECT(i->parent) : nullptr);
+    }
+    ~OfxParseTaskData() { g_weak_ref_clear(&parent_ref); }
+};
+
+static int collect_security_cb (const struct OfxSecurityData d, void* ud)
+{
+    static_cast<OfxParseTaskData*>(ud)->events.emplace_back(d);
+    return 0;
+}
+
+static int collect_account_cb (struct OfxAccountData d, void* ud)
+{
+    static_cast<OfxParseTaskData*>(ud)->events.emplace_back(d);
+    return 0;
+}
+
+static int collect_statement_cb (struct OfxStatementData d, void* ud)
+{
+    static_cast<OfxParseTaskData*>(ud)->events.emplace_back(d);
+    return 0;
+}
+
+static int collect_transaction_cb (OfxTransactionData d, void* ud)
+{
+    OfxTxRecord rec;
+    rec.tx = d;
+    if (d.account_ptr)
+        rec.account_copy = *d.account_ptr;
+    if (d.security_data_ptr)
+        rec.security_copy = *d.security_data_ptr;
+    rec.tx.account_ptr = nullptr;
+    rec.tx.security_data_ptr = nullptr;
+    static_cast<OfxParseTaskData*>(ud)->events.emplace_back(std::move(rec));
+    return 0;
+}
+
+static void
+ofx_parse_task_worker (GTask* task, gpointer /*source*/, gpointer task_data, GCancellable* /*cancel*/)
+{
+    auto* data = static_cast<OfxParseTaskData*>(task_data);
+    LibofxContextPtr ctx = libofx_get_new_context();
+    ofx_set_statement_cb (ctx, collect_statement_cb, data);
+    ofx_set_account_cb (ctx, collect_account_cb, data);
+    ofx_set_transaction_cb (ctx, collect_transaction_cb, data);
+    ofx_set_security_cb (ctx, collect_security_cb, data);
+    libofx_proc_file (ctx, data->selected_filename.c_str(), AUTODETECT);
+    libofx_free_context (ctx);
+    g_task_return_boolean (task, TRUE);
+}
+
+static void
+on_ofx_parse_task_done (GObject* /*source*/, GAsyncResult* res, gpointer /*user_data*/)
+{
+    GTask* task = G_TASK(res);
+    auto* data = static_cast<OfxParseTaskData*>(g_task_get_task_data(task));
+    if (!data)
+        return;
+
+    auto* parent_w = static_cast<GtkWidget*>(g_weak_ref_get(&data->parent_ref));
+    if (!parent_w)
+    {
+        gnc_window_show_progress (nullptr, -1);
+        return;
+    }
+    gtk_widget_set_sensitive (parent_w, TRUE);
+    gnc_unset_busy_cursor (parent_w);
+    g_object_unref(parent_w);
+
+    gnc_window_show_progress (nullptr, -1);
+
+    ofx_info* info = data->info;
+    gnc_suspend_gui_refresh ();
+    for (auto& ev : data->events)
+    {
+        std::visit([info](auto& item) {
+            using T = std::decay_t<decltype(item)>;
+            if constexpr (std::is_same_v<T, OfxSecurityData>)
+                ofx_proc_security_cb(item, info);
+            else if constexpr (std::is_same_v<T, OfxAccountData>)
+                ofx_proc_account_cb(item, info);
+            else if constexpr (std::is_same_v<T, OfxStatementData>)
+                ofx_proc_statement_cb(item, info);
+            else if constexpr (std::is_same_v<T, OfxTxRecord>)
+            {
+                item.tx.account_ptr = item.account_copy ? &(*item.account_copy) : nullptr;
+                item.tx.security_data_ptr = item.security_copy ? &(*item.security_copy) : nullptr;
+                ofx_proc_transaction_cb(item.tx, info);
+            }
+        }, ev);
+    }
+    gnc_resume_gui_refresh ();
+
+    runMatcher (info, const_cast<char*>(data->selected_filename.c_str()), TRUE);
+}
+
 // Aux function to process the OFX file in info->file_list
 static void
 gnc_file_ofx_import_process_file (ofx_info* info)
 {
-    LibofxContextPtr libofx_context;
     char* filename = NULL;
     char * selected_filename = NULL;
     GtkWindow *parent = info->parent;
@@ -1458,7 +1610,6 @@ gnc_file_ofx_import_process_file (ofx_info* info)
         return;
 
     filename = static_cast<char*>(info->file_list->data);
-    libofx_context = libofx_get_new_context();
 
 #ifdef G_OS_WIN32
     selected_filename = g_win32_locale_filename_from_utf8 (filename);
@@ -1472,27 +1623,26 @@ gnc_file_ofx_import_process_file (ofx_info* info)
     info->num_trans_processed = 0;
     info->statement = NULL;
 
-    /* Initialize libofx and set the callbacks*/
-    ofx_set_statement_cb (libofx_context, ofx_proc_statement_cb, info);
-    ofx_set_account_cb (libofx_context, ofx_proc_account_cb, info);
-    ofx_set_transaction_cb (libofx_context, ofx_proc_transaction_cb, info);
-    ofx_set_security_cb (libofx_context, ofx_proc_security_cb, info);
-    /*ofx_set_status_cb(libofx_context, ofx_proc_status_cb, 0);*/
-
-    // Create the match dialog, and run the ofx file through the importer.
+    // Create the match dialog and parse the OFX/QFX file off the UI thread.
     info->gnc_ofx_importer_gui = gnc_gen_trans_list_new (GTK_WIDGET(parent), NULL, FALSE, 42, FALSE);
+    if (parent)
+    {
+        gnc_set_busy_cursor (GTK_WIDGET(parent), TRUE);
+        gtk_widget_set_sensitive (GTK_WIDGET(parent), FALSE);
+    }
     gnc_window_show_progress (_("Parsing OFX/QFX file…"), 0.0);
-    while (gtk_events_pending ())
-        gtk_main_iteration ();
-    libofx_proc_file (libofx_context, selected_filename, AUTODETECT);
-    gnc_window_show_progress (nullptr, -1);
 
+    auto* task_data = new OfxParseTaskData(info, selected_filename ? selected_filename : "");
+    g_free (selected_filename);
 
-    // Free the libofx context before recursing to process the next file
-    libofx_free_context(libofx_context);
-    runMatcher(info, selected_filename,true);
-    g_free(selected_filename);
+    GTask* task = g_task_new (nullptr, nullptr, on_ofx_parse_task_done, nullptr);
+    g_task_set_task_data (task, task_data, [](gpointer p) {
+        delete static_cast<OfxParseTaskData*>(p);
+    });
+    g_task_run_in_thread (task, ofx_parse_task_worker);
+    g_object_unref (task);
 }
+
 
 // The main import function. Starts the chain of file imports (if there are several)
 void gnc_file_ofx_import (GtkWindow *parent)

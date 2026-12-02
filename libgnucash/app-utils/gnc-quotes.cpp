@@ -25,7 +25,10 @@
 #include <qoflog.h>
 
 #include <algorithm>
+#include <chrono>
+#include <functional>
 #include <stdexcept>
+
 #include <vector>
 #include <string>
 #include <iostream>
@@ -111,6 +114,13 @@ public:
     virtual const StrVec& get_sources() const noexcept = 0;
     virtual const std::string & get_version() const noexcept = 0;
     virtual QuoteResult get_quotes(const std::string& json_str) const = 0;
+    virtual QuoteResult get_quotes_cancellable(const std::string& json_str,
+                                               const std::function<bool()>& /*is_cancelled*/,
+                                               int /*timeout_sec*/) const
+    {
+        return get_quotes(json_str);
+    }
+
 };
 
 
@@ -126,8 +136,11 @@ public:
     void fetch (CommVec& commodities);
     void fetch (gnc_commodity *comm);
     std::pair<CommVec, std::string> prepare_fetch (QofBook *book);
-    std::string fetch_raw (const std::string& json_str) const;
+    std::string fetch_raw (const std::string& json_str,
+                           const std::function<bool()>& is_cancelled = {},
+                           int timeout_sec = 60) const;
     void apply_fetch (const std::string& quote_str, const CommVec& commodities);
+
     void report (const char* source, const StrVec& commodities, bool verbose);
 
 
@@ -164,9 +177,15 @@ public:
     ~GncFQQuoteSource() = default;
     const std::string& get_version() const noexcept override { return m_version; }
     const StrVec& get_sources() const noexcept override { return m_sources; }
-    QuoteResult get_quotes(const std::string&) const override;
-private:
-    QuoteResult run_cmd (const StrVec& args, const std::string& json_string) const;
+    QuoteResult get_quotes(const std::string& json_str) const override;
+    QuoteResult get_quotes_cancellable(const std::string& json_str,
+                                       const std::function<bool()>& is_cancelled,
+                                       int timeout_sec) const override;
+    private:
+    QuoteResult run_cmd (const StrVec& args, const std::string& json_string,
+                         const std::function<bool()>& is_cancelled = {},
+                         int timeout_sec = 60) const;
+
     void set_api_key(const char* api_pref, const char* api_env);
 };
 
@@ -219,11 +238,23 @@ QuoteResult
 GncFQQuoteSource::get_quotes(const std::string& json_str) const
 {
     StrVec args{"-w", c_fq_wrapper, "-f" };
-    return run_cmd(args, json_str);
+    return run_cmd(args, json_str, {}, 60);
 }
 
 QuoteResult
-GncFQQuoteSource::run_cmd (const StrVec& args, const std::string& json_string) const
+GncFQQuoteSource::get_quotes_cancellable(const std::string& json_str,
+                                         const std::function<bool()>& is_cancelled,
+                                         int timeout_sec) const
+{
+    StrVec args{"-w", c_fq_wrapper, "-f" };
+    return run_cmd(args, json_str, is_cancelled, timeout_sec);
+}
+
+
+QuoteResult
+GncFQQuoteSource::run_cmd (const StrVec& args, const std::string& json_string,
+                           const std::function<bool()>& is_cancelled,
+                           int timeout_sec) const
 {
     StrVec out_vec, err_vec;
     int cmd_result;
@@ -232,9 +263,13 @@ GncFQQuoteSource::run_cmd (const StrVec& args, const std::string& json_string) c
     {
         std::future<std::vector<char> > out_buf, err_buf;
         boost::asio::io_context svc;
+        boost::asio::steady_timer poll_timer(svc);
+        bool cancelled = false;
+        bool timed_out = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_sec);
 
         auto input_buf = bp::buffer (json_string);
-	bp::child process;
+        bp::child process;
         process = bp::child(c_cmd, args,
                             bp::std_out > out_buf,
                             bp::std_err > err_buf,
@@ -242,11 +277,53 @@ GncFQQuoteSource::run_cmd (const StrVec& args, const std::string& json_string) c
 #ifdef BOOST_WINDOWS_API
                             bp::windows::create_no_window,
 #endif
+                            bp::on_exit = [&](int, const std::error_code&) {
+                                poll_timer.cancel();
+                            },
                             m_env,
                             svc);
 
-	svc.run();
-	process.wait();
+        std::function<void(const boost::system::error_code&)> on_poll;
+        on_poll = [&](const boost::system::error_code& ec) {
+            if (ec == boost::asio::error::operation_aborted)
+                return;
+            std::error_code run_ec;
+            if (!process.running(run_ec))
+                return;
+            if (is_cancelled && is_cancelled())
+            {
+                cancelled = true;
+                std::error_code term_ec;
+                process.terminate(term_ec);
+                svc.stop();
+                return;
+            }
+            if (timeout_sec > 0 && std::chrono::steady_clock::now() >= deadline)
+            {
+                timed_out = true;
+                std::error_code term_ec;
+                process.terminate(term_ec);
+                svc.stop();
+                return;
+            }
+            poll_timer.expires_after(std::chrono::milliseconds(100));
+            poll_timer.async_wait(on_poll);
+        };
+
+        if (is_cancelled || timeout_sec > 0)
+        {
+            poll_timer.expires_after(std::chrono::milliseconds(100));
+            poll_timer.async_wait(on_poll);
+        }
+
+        svc.run();
+        process.wait();
+
+        if (cancelled)
+            return QuoteResult(-2, {}, {"Quote retrieval cancelled."});
+        if (timed_out)
+            return QuoteResult(-3, {}, {"Finance::Quote timed out after " + std::to_string(timeout_sec) + " seconds."});
+
 
         {
             auto raw = out_buf.get();
@@ -365,13 +442,19 @@ GncQuotesImpl::prepare_fetch (QofBook *book)
     return {std::move(commodities), std::move(json_str)};
 }
 
-static inline std::string get_quotes(const std::string& json_str, const std::unique_ptr<GncQuoteSource>& qs);
+static inline std::string get_quotes(const std::string& json_str,
+                                     const std::unique_ptr<GncQuoteSource>& qs,
+                                     const std::function<bool()>& is_cancelled = {},
+                                     int timeout_sec = 60);
 
 std::string
-GncQuotesImpl::fetch_raw (const std::string& json_str) const
+GncQuotesImpl::fetch_raw (const std::string& json_str,
+                          const std::function<bool()>& is_cancelled,
+                          int timeout_sec) const
 {
-    return get_quotes(json_str, m_quotesource);
+    return get_quotes(json_str, m_quotesource, is_cancelled, timeout_sec);
 }
+
 
 void
 GncQuotesImpl::apply_fetch (const std::string& quote_str, const CommVec& commodities)
@@ -511,9 +594,11 @@ GncQuotesImpl::comm_vec_to_json_string(const CommVec &comm_vec) const
 }
 
 static inline std::string
-get_quotes(const std::string& json_str, const std::unique_ptr<GncQuoteSource>& qs)
+get_quotes(const std::string& json_str, const std::unique_ptr<GncQuoteSource>& qs,
+           const std::function<bool()>& is_cancelled, int timeout_sec)
 {
-    auto [rv, quotes, errors] = qs->get_quotes(json_str);
+    auto [rv, quotes, errors] = qs->get_quotes_cancellable(json_str, is_cancelled, timeout_sec);
+
     std::string answer;
 
     if (rv == 0)
@@ -1131,10 +1216,13 @@ GncQuotes::prepare_fetch (QofBook *book)
 }
 
 std::string
-GncQuotes::fetch_raw (const std::string& json_str) const
+GncQuotes::fetch_raw (const std::string& json_str,
+                      std::function<bool()> is_cancelled,
+                      int timeout_sec) const
 {
-    return m_impl->fetch_raw (json_str);
+    return m_impl->fetch_raw (json_str, is_cancelled, timeout_sec);
 }
+
 
 void
 GncQuotes::apply_fetch (const std::string& quote_str, const CommVec& commodities)

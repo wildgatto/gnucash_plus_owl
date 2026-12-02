@@ -730,7 +730,13 @@ get_quotes_task_worker (GTask *task, gpointer /*source*/, gpointer task_data,
     }
     try
     {
-        p->response_json = p->quotes->fetch_raw (p->request_json);
+        p->response_json = p->quotes->fetch_raw (
+            p->request_json,
+            [cancellable]() -> bool {
+                return cancellable && g_cancellable_is_cancelled (cancellable);
+            },
+            60);
+
         g_task_return_boolean (task, TRUE);
     }
     catch (const GncQuoteException& err)

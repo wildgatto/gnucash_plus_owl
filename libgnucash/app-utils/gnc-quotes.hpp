@@ -24,8 +24,10 @@
 
 #include <memory>
 #include <string>
+#include <functional>
 #include <vector>
 #include <utility>
+
 #include <gnc-commodity.hpp> // For CommVec alias
 
 #include <glib.h>
@@ -98,8 +100,11 @@ public:
      * 3. apply_fetch() runs back on the GTK main thread (writes to PriceDB).
      */
     std::pair<CommVec, std::string> prepare_fetch (QofBook *book);
-    std::string fetch_raw (const std::string& json_str) const;
+    std::string fetch_raw (const std::string& json_str,
+                           std::function<bool()> is_cancelled = {},
+                           int timeout_sec = 60) const;
     void apply_fetch (const std::string& quote_str, const CommVec& commodities);
+
     /** Report quote results from Finance::Quote to std::cout.
 
      *
