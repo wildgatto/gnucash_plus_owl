@@ -57,6 +57,7 @@ set (gnc_gnome_noinst_HEADERS
   gnc-plugin-page-smart-rules.h
   gnc-plugin-page-investment.h
   gnc-plugin-page-flex-budget.h
+  gnc-plugin-page-forecast.h
 
 
   gnc-plugin-page-sx-list.h
@@ -66,6 +67,7 @@ set (gnc_gnome_noinst_HEADERS
   gnc-smart-rules-engine.hpp
   gnc-investment-engine.hpp
   gnc-flex-budget-engine.hpp
+  gnc-forecast-engine.hpp
 
 
 
@@ -143,6 +145,7 @@ set (gnc_gnome_SOURCES
   gnc-plugin-page-smart-rules.cpp
   gnc-plugin-page-investment.cpp
   gnc-plugin-page-flex-budget.cpp
+  gnc-plugin-page-forecast.cpp
 
 
   gnc-owl-ai-client.cpp
@@ -151,6 +154,7 @@ set (gnc_gnome_SOURCES
   gnc-smart-rules-engine.cpp
   gnc-investment-engine.cpp
   gnc-flex-budget-engine.cpp
+  gnc-forecast-engine.cpp
 
 
 

@@ -105,6 +105,7 @@ set (test_dashboard_engine_SOURCES
     gtest-dashboard-engine.cpp
   gtest-investment-engine.cpp
   gtest-flex-budget-engine.cpp
+  gtest-forecast-engine.cpp
     ${CMAKE_SOURCE_DIR}/gnucash/gnome/gnc-dashboard-engine.cpp
 )
 
@@ -126,6 +127,7 @@ gnc_add_test (test-dashboard-engine
 set (test_investment_engine_SOURCES
     gtest-investment-engine.cpp
   gtest-flex-budget-engine.cpp
+  gtest-forecast-engine.cpp
     ${CMAKE_SOURCE_DIR}/gnucash/gnome/gnc-investment-engine.cpp
 )
 
@@ -146,6 +148,7 @@ gnc_add_test (test-investment-engine
 
 set (test_flex_budget_engine_SOURCES
     gtest-flex-budget-engine.cpp
+  gtest-forecast-engine.cpp
     ${CMAKE_SOURCE_DIR}/gnucash/gnome/gnc-flex-budget-engine.cpp
 )
 
@@ -164,6 +167,26 @@ gnc_add_test (test-flex-budget-engine
     test_flex_budget_engine_LIBS
 )
 
+set (test_forecast_engine_SOURCES
+    gtest-forecast-engine.cpp
+    ${CMAKE_SOURCE_DIR}/gnucash/gnome/gnc-forecast-engine.cpp
+)
+
+set (test_forecast_engine_INCLUDE_DIRS
+    ${CMAKE_SOURCE_DIR}/gnucash/gnome
+)
+
+set (test_forecast_engine_LIBS
+    gtest
+    gtest_main
+)
+
+gnc_add_test (test-forecast-engine
+    "${test_forecast_engine_SOURCES}"
+    test_forecast_engine_INCLUDE_DIRS
+    test_forecast_engine_LIBS
+)
+
 
 set_dist_list(test_gnome_DIST
   CMakeLists.txt
@@ -177,5 +200,6 @@ set_dist_list(test_gnome_DIST
   gtest-dashboard-engine.cpp
   gtest-investment-engine.cpp
   gtest-flex-budget-engine.cpp
+  gtest-forecast-engine.cpp
 
 )

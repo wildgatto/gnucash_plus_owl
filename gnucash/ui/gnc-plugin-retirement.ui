@@ -31,5 +31,10 @@
       <attribute name="action">gnc-plugin-retirement-actions.ToolsFlexBudgetAction</attribute>
       <attribute name="tooltip" translatable="yes">Track Fixed bills, unified Flex spending pool, and Rollover sinking funds</attribute>
     </item>
+    <item>
+      <attribute name="label" translatable="yes">Net Worth &amp; Cashflow _Forecast…</attribute>
+      <attribute name="action">gnc-plugin-retirement-actions.ToolsForecastAction</attribute>
+      <attribute name="tooltip" translatable="yes">Simulate 1-to-10 year Net Worth &amp; Cashflow What-If scenarios</attribute>
+    </item>
   </menu>
 </interface>
