@@ -54,7 +54,9 @@ set (gnc_gnome_noinst_HEADERS
   gnc-plugin-page-retirement.h
   gnc-plugin-page-estate.h
   gnc-plugin-page-sx-list.h
+  gnc-owl-ai-client.hpp
   gnc-retirement-engine.hpp
+
   gnc-split-reg.h
   reconcile-view.h
   search-owner.h
@@ -125,7 +127,9 @@ set (gnc_gnome_SOURCES
   gnc-plugin-page-register-sort.cpp
   gnc-plugin-page-retirement.cpp
   gnc-plugin-page-estate.cpp
+  gnc-owl-ai-client.cpp
   gnc-retirement-engine.cpp
+
   gnc-plugin-page-report.cpp
   gnc-plugin-page-sx-list.cpp
   gnc-split-reg.c

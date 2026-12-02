@@ -37,6 +37,9 @@
 #include <random>
 #include <sstream>
 
+#include <nlohmann/json.hpp>
+
+
 namespace gnc::retirement {
 
 namespace {
@@ -2225,144 +2228,9 @@ std::string export_report_html(const PlanInput& input,
     return oss.str();
 }
 
-namespace {
-
-std::string json_escape(const std::string& s)
-{
-    std::string out;
-    out.reserve(s.size() + 16);
-    for (unsigned char c : s)
-    {
-        switch (c)
-        {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20)
-                {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    out += buf;
-                }
-                else
-                {
-                    out.push_back(static_cast<char>(c));
-                }
-        }
-    }
-    return out;
-}
-
-// Extract a JSON string value starting at the opening quote `qpos`
-std::string parse_json_string_at(const std::string& json, size_t qpos)
-{
-    if (qpos >= json.size() || json[qpos] != '"')
-        return {};
-    std::string out;
-    for (size_t i = qpos + 1; i < json.size(); ++i)
-    {
-        char c = json[i];
-        if (c == '"')
-            return out;
-        if (c == '\\' && i + 1 < json.size())
-        {
-            char esc = json[++i];
-            switch (esc)
-            {
-                case '"':  out.push_back('"'); break;
-                case '\\': out.push_back('\\'); break;
-                case '/':  out.push_back('/'); break;
-                case 'b':  out.push_back('\b'); break;
-                case 'f':  out.push_back('\f'); break;
-                case 'n':  out.push_back('\n'); break;
-                case 'r':  out.push_back('\r'); break;
-                case 't':  out.push_back('\t'); break;
-                case 'u':
-                    if (i + 4 < json.size())
-                    {
-                        try
-                        {
-                            unsigned int cp = static_cast<unsigned int>(std::stoul(json.substr(i + 1, 4), nullptr, 16));
-                            if (cp >= 0xD800 && cp <= 0xDBFF && i + 10 < json.size() &&
-                                json[i + 5] == '\\' && json[i + 6] == 'u')
-                            {
-                                unsigned int lo = static_cast<unsigned int>(std::stoul(json.substr(i + 7, 4), nullptr, 16));
-                                if (lo >= 0xDC00 && lo <= 0xDFFF)
-                                {
-                                    cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
-                                    i += 6;
-                                }
-                            }
-                            if (cp < 0x80)
-                            {
-                                out.push_back(static_cast<char>(cp));
-                            }
-                            else if (cp < 0x800)
-                            {
-                                out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                            }
-                            else if (cp < 0x10000)
-                            {
-                                out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-                                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                            }
-                            else if (cp <= 0x10FFFF)
-                            {
-                                out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-                                out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-                                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                            }
-                            i += 4;
-                        }
-                        catch (...) { out.push_back('u'); }
-                    }
-
-                    else
-                    {
-                        out.push_back('u');
-                    }
-                    break;
-                default:   out.push_back(esc); break;
-            }
-        }
-        else
-        {
-            out.push_back(c);
-        }
-    }
-    return out;
-}
-
-std::string find_json_string_field(const std::string& json, const std::string& key, size_t start_pos = 0)
-{
-    std::string pat = "\"" + key + "\"";
-    size_t pos = json.find(pat, start_pos);
-    while (pos != std::string::npos)
-    {
-        size_t colon = json.find(':', pos + pat.size());
-        if (colon == std::string::npos)
-            return {};
-        size_t val = colon + 1;
-        while (val < json.size() && std::isspace(static_cast<unsigned char>(json[val])))
-            ++val;
-        if (val < json.size() && json[val] == '"')
-            return parse_json_string_at(json, val);
-        pos = json.find(pat, pos + pat.size());
-    }
-    return {};
-}
-
-} // namespace
 
 std::string build_ai_plan_summary(const PlanInput& input,
+
                                   const PlanResult& result)
 {
     std::ostringstream oss;
@@ -2452,47 +2320,101 @@ std::string build_ai_request_json(AiProvider provider,
                                   bool stream,
                                   const AiConfig& cfg)
 {
-    std::ostringstream oss;
-    oss.imbue(std::locale::classic());
+    using json = nlohmann::json;
+    json body;
     if (provider == AiProvider::Ollama)
     {
-        oss << "{\"model\":\"" << json_escape(model) << "\","
-            << "\"stream\":" << (stream ? "true" : "false") << ","
-            << "\"options\":{"
-            <<   "\"temperature\":" << cfg.temperature << ","
-            <<   "\"repeat_penalty\":1.15,"
-            <<   "\"num_predict\":" << cfg.max_tokens << ","
-            <<   "\"num_ctx\":" << cfg.num_ctx
-            << "},"
-            << "\"messages\":["
-            << "{\"role\":\"system\",\"content\":\"" << json_escape(system_prompt) << "\"},"
-            << "{\"role\":\"user\",\"content\":\"" << json_escape(user_prompt) << "\"}"
-            << "]}";
+        body = {
+            {"model", model},
+            {"stream", stream},
+            {"options", {
+                {"temperature", cfg.temperature},
+                {"repeat_penalty", 1.15},
+                {"num_predict", cfg.max_tokens},
+                {"num_ctx", cfg.num_ctx}
+            }},
+            {"messages", json::array({
+                {{"role", "system"}, {"content", system_prompt}},
+                {{"role", "user"}, {"content", user_prompt}}
+            })}
+        };
     }
     else if (provider == AiProvider::Gemini)
     {
-        oss << "{\"system_instruction\":{\"parts\":[{\"text\":\"" << json_escape(system_prompt) << "\"}]},"
-            << "\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"" << json_escape(user_prompt) << "\"}]}],"
-            << "\"generationConfig\":{"
-            <<   "\"temperature\":" << cfg.temperature << ","
-            <<   "\"maxOutputTokens\":" << cfg.max_tokens;
+        json gen_cfg = {
+            {"temperature", cfg.temperature},
+            {"maxOutputTokens", cfg.max_tokens}
+        };
         if (cfg.thinking_budget >= 0)
-            oss << ",\"thinkingConfig\":{\"thinkingBudget\":" << cfg.thinking_budget << "}";
-        oss << "}}";
+            gen_cfg["thinkingConfig"] = {{"thinkingBudget", cfg.thinking_budget}};
+        body = {
+            {"system_instruction", {{"parts", json::array({{{"text", system_prompt}}})}}},
+            {"contents", json::array({
+                {{"role", "user"}, {"parts", json::array({{{"text", user_prompt}}})}}
+            })},
+            {"generationConfig", std::move(gen_cfg)}
+        };
     }
     else
     {
-        oss << "{\"model\":\"" << json_escape(model) << "\","
-            << "\"stream\":" << (stream ? "true" : "false") << ","
-            << "\"temperature\":" << cfg.temperature << ","
-            << "\"max_tokens\":" << cfg.max_tokens << ","
-            << "\"messages\":["
-            << "{\"role\":\"system\",\"content\":\"" << json_escape(system_prompt) << "\"},"
-            << "{\"role\":\"user\",\"content\":\"" << json_escape(user_prompt) << "\"}"
-            << "]}";
+        body = {
+            {"model", model},
+            {"stream", stream},
+            {"temperature", cfg.temperature},
+            {"max_tokens", cfg.max_tokens},
+            {"messages", json::array({
+                {{"role", "system"}, {"content", system_prompt}},
+                {{"role", "user"}, {"content", user_prompt}}
+            })}
+        };
     }
-    return oss.str();
+    return body.dump();
 }
+
+namespace {
+
+std::string extract_json_error_msg(const nlohmann::json& j)
+{
+    if (!j.is_object() || !j.contains("error"))
+        return {};
+    const auto& err = j["error"];
+    if (err.is_string())
+        return err.get<std::string>();
+    if (err.is_object())
+    {
+        if (err.contains("message") && err["message"].is_string())
+            return err["message"].get<std::string>();
+        return err.dump();
+    }
+    return {};
+}
+
+std::string extract_gemini_parts_text(const nlohmann::json& j)
+{
+    std::string combined;
+    if (!j.is_object() || !j.contains("candidates") || !j["candidates"].is_array())
+        return combined;
+    for (const auto& cand : j["candidates"])
+    {
+        if (!cand.is_object() || !cand.contains("content"))
+            continue;
+        const auto& content = cand["content"];
+        if (!content.is_object() || !content.contains("parts") || !content["parts"].is_array())
+            continue;
+        for (const auto& part : content["parts"])
+        {
+            if (!part.is_object())
+                continue;
+            if (part.contains("thought") && part["thought"].is_boolean() && part["thought"].get<bool>())
+                continue;
+            if (part.contains("text") && part["text"].is_string())
+                combined += part["text"].get<std::string>();
+        }
+    }
+    return combined;
+}
+
+} // namespace
 
 std::string extract_ai_stream_line(AiProvider provider,
                                    const std::string& line)
@@ -2511,32 +2433,43 @@ std::string extract_ai_stream_line(AiProvider provider,
     }
     if (s == "[DONE]")
         return {};
-    if (s.find("\"error\"") != std::string::npos)
-    {
-        std::string err = find_json_string_field(s, "message");
-        if (err.empty()) err = find_json_string_field(s, "error");
-        if (!err.empty()) return "\n[Error: " + err + "]";
-    }
+
+    const auto j = nlohmann::json::parse(s, nullptr, false);
+    if (j.is_discarded() || !j.is_object())
+        return {};
+
+    if (std::string err = extract_json_error_msg(j); !err.empty())
+        return "\n[Error: " + err + "]";
 
     if (provider == AiProvider::Ollama)
     {
-        size_t msg_pos = s.find("\"message\"");
-        if (msg_pos != std::string::npos)
-            return find_json_string_field(s, "content", msg_pos);
-        std::string tok = find_json_string_field(s, "response");
-        if (tok.empty()) tok = find_json_string_field(s, "content");
-        return tok;
+        if (j.contains("message") && j["message"].is_object() &&
+            j["message"].contains("content") && j["message"]["content"].is_string())
+            return j["message"]["content"].get<std::string>();
+        if (j.contains("response") && j["response"].is_string())
+            return j["response"].get<std::string>();
+        if (j.contains("content") && j["content"].is_string())
+            return j["content"].get<std::string>();
+        return {};
     }
+
     if (provider == AiProvider::Gemini)
+        return extract_gemini_parts_text(j);
+
+    if (j.contains("choices") && j["choices"].is_array() && !j["choices"].empty())
     {
-        size_t cand = s.find("\"candidates\"");
-        return find_json_string_field(s, "text", (cand != std::string::npos) ? cand : 0);
+        const auto& c0 = j["choices"][0];
+        if (c0.is_object())
+        {
+            if (c0.contains("delta") && c0["delta"].is_object() &&
+                c0["delta"].contains("content") && c0["delta"]["content"].is_string())
+                return c0["delta"]["content"].get<std::string>();
+            if (c0.contains("message") && c0["message"].is_object() &&
+                c0["message"].contains("content") && c0["message"]["content"].is_string())
+                return c0["message"]["content"].get<std::string>();
+        }
     }
-    size_t delta = s.find("\"delta\"");
-    if (delta != std::string::npos)
-        return find_json_string_field(s, "content", delta);
-    size_t ch = s.find("\"choices\"");
-    return find_json_string_field(s, "content", (ch != std::string::npos) ? ch : 0);
+    return {};
 }
 
 std::string extract_ai_response_text(AiProvider provider,
@@ -2545,74 +2478,51 @@ std::string extract_ai_response_text(AiProvider provider,
     if (response_json.empty())
         return "Empty response from AI provider.";
 
-    // Check for API error message first
-    if (response_json.find("\"error\"") != std::string::npos)
-    {
-        std::string err_msg = find_json_string_field(response_json, "message");
-        if (err_msg.empty())
-            err_msg = find_json_string_field(response_json, "error");
-        if (!err_msg.empty())
-            return "AI Provider Error: " + err_msg;
-    }
+    const auto j = nlohmann::json::parse(response_json, nullptr, false);
+    if (j.is_discarded() || !j.is_object())
+        return response_json;
+
+    if (std::string err = extract_json_error_msg(j); !err.empty())
+        return "AI Provider Error: " + err;
 
     if (provider == AiProvider::Ollama)
     {
-        size_t msg_pos = response_json.find("\"message\"");
-        if (msg_pos != std::string::npos)
+        if (j.contains("message") && j["message"].is_object() &&
+            j["message"].contains("content") && j["message"]["content"].is_string())
         {
-            std::string txt = find_json_string_field(response_json, "content", msg_pos);
+            std::string txt = j["message"]["content"].get<std::string>();
             if (!txt.empty()) return txt;
         }
-        std::string txt = find_json_string_field(response_json, "response");
-        if (txt.empty())
-            txt = find_json_string_field(response_json, "content");
-        return txt.empty() ? response_json : txt;
+        if (j.contains("response") && j["response"].is_string())
+        {
+            std::string txt = j["response"].get<std::string>();
+            if (!txt.empty()) return txt;
+        }
+        if (j.contains("content") && j["content"].is_string())
+        {
+            std::string txt = j["content"].get<std::string>();
+            if (!txt.empty()) return txt;
+        }
+        return response_json;
     }
+
     if (provider == AiProvider::Gemini)
     {
-        size_t cand = response_json.find("\"candidates\"");
-        size_t pos = (cand != std::string::npos) ? cand : 0;
-        std::string combined;
-        while ((pos = response_json.find("\"text\"", pos)) != std::string::npos)
-        {
-            // Skip Gemini 2.5+ chain-of-thought parts marked with "thought": true
-            size_t obj_start = response_json.rfind('{', pos);
-            size_t obj_end = response_json.find('}', pos);
-            if (obj_start != std::string::npos && obj_end != std::string::npos)
-            {
-                std::string part_obj = response_json.substr(obj_start, obj_end - obj_start + 1);
-                size_t th = part_obj.find("\"thought\"");
-                if (th != std::string::npos)
-                {
-                    size_t tc = part_obj.find(':', th + 9);
-                    if (tc != std::string::npos)
-                    {
-                        size_t tv = tc + 1;
-                        while (tv < part_obj.size() && std::isspace(static_cast<unsigned char>(part_obj[tv]))) ++tv;
-                        if (part_obj.compare(tv, 4, "true") == 0)
-                        {
-                            pos += 6;
-                            continue;
-                        }
-                    }
-                }
-            }
-            size_t colon = response_json.find(':', pos + 6);
-            if (colon == std::string::npos) break;
-            size_t val = colon + 1;
-            while (val < response_json.size() && std::isspace(static_cast<unsigned char>(response_json[val]))) ++val;
-            if (val < response_json.size() && response_json[val] == '"')
-                combined += parse_json_string_at(response_json, val);
-            pos += 6;
-        }
+        std::string combined = extract_gemini_parts_text(j);
         return combined.empty() ? response_json : combined;
     }
 
-    // OpenAI-compatible: choices[0].message.content
-    size_t ch = response_json.find("\"choices\"");
-    std::string txt = find_json_string_field(
-        response_json, "content", (ch != std::string::npos) ? ch : 0);
-    return txt.empty() ? response_json : txt;
+    if (j.contains("choices") && j["choices"].is_array() && !j["choices"].empty())
+    {
+        const auto& c0 = j["choices"][0];
+        if (c0.is_object() && c0.contains("message") && c0["message"].is_object() &&
+            c0["message"].contains("content") && c0["message"]["content"].is_string())
+        {
+            std::string txt = c0["message"]["content"].get<std::string>();
+            if (!txt.empty()) return txt;
+        }
+    }
+    return response_json;
 }
 
 bool parse_ai_whatif_json(const std::string& ai_text,
@@ -2620,7 +2530,6 @@ bool parse_ai_whatif_json(const std::string& ai_text,
                           std::vector<std::string>& out_changes)
 {
     out_changes.clear();
-    // Locate ```json ... ``` or last {...} object
     std::string block;
     size_t fence = ai_text.find("```json");
     if (fence != std::string::npos)
@@ -2640,35 +2549,22 @@ bool parse_ai_whatif_json(const std::string& ai_text,
     if (block.empty())
         return false;
 
+    const auto j = nlohmann::json::parse(block, nullptr, false);
+    if (j.is_discarded() || !j.is_object())
+        return false;
+
     auto read_num = [&](const char* key, double& out_val) -> bool {
-        std::string pat = std::string("\"") + key + "\"";
-        size_t p = block.find(pat);
-        if (p == std::string::npos) return false;
-        size_t c = block.find(':', p + pat.size());
-        if (c == std::string::npos) return false;
-        size_t v = c + 1;
-        while (v < block.size() && std::isspace(static_cast<unsigned char>(block[v]))) ++v;
-        if (v >= block.size()) return false;
-        try
-        {
-            size_t idx = 0;
-            out_val = std::stod(block.substr(v), &idx);
-            return idx > 0;
-        }
-        catch (...) { return false; }
+        if (!j.contains(key) || !j[key].is_number())
+            return false;
+        out_val = j[key].get<double>();
+        return true;
     };
 
     auto read_bool = [&](const char* key, bool& out_val) -> bool {
-        std::string pat = std::string("\"") + key + "\"";
-        size_t p = block.find(pat);
-        if (p == std::string::npos) return false;
-        size_t c = block.find(':', p + pat.size());
-        if (c == std::string::npos) return false;
-        size_t v = c + 1;
-        while (v < block.size() && std::isspace(static_cast<unsigned char>(block[v]))) ++v;
-        if (block.compare(v, 4, "true") == 0) { out_val = true; return true; }
-        if (block.compare(v, 5, "false") == 0) { out_val = false; return true; }
-        return false;
+        if (!j.contains(key) || !j[key].is_boolean())
+            return false;
+        out_val = j[key].get<bool>();
+        return true;
     };
 
     PlanInput mod = in_out_plan;
@@ -2756,30 +2652,35 @@ std::vector<std::string> extract_ai_models_list(AiProvider provider,
                                                 const std::string& response_json)
 {
     std::vector<std::string> models;
-    const std::string key = (provider == AiProvider::OpenAICompatible) ? "\"id\"" : "\"name\"";
-    size_t pos = 0;
-    while ((pos = response_json.find(key, pos)) != std::string::npos)
+    const auto j = nlohmann::json::parse(response_json, nullptr, false);
+    if (j.is_discarded())
+        return models;
+
+    const char* arr_key = (provider == AiProvider::OpenAICompatible) ? "data" : "models";
+    const char* item_key = (provider == AiProvider::OpenAICompatible) ? "id" : "name";
+
+    const nlohmann::json* arr = nullptr;
+    if (j.is_object() && j.contains(arr_key) && j[arr_key].is_array())
+        arr = &j[arr_key];
+    else if (j.is_array())
+        arr = &j;
+    if (!arr)
+        return models;
+
+    for (const auto& item : *arr)
     {
-        size_t colon = response_json.find(':', pos + key.size());
-        if (colon == std::string::npos)
-            break;
-        size_t val = colon + 1;
-        while (val < response_json.size() && std::isspace(static_cast<unsigned char>(response_json[val])))
-            ++val;
-        if (val < response_json.size() && response_json[val] == '"')
+        if (!item.is_object() || !item.contains(item_key) || !item[item_key].is_string())
+            continue;
+        std::string m = item[item_key].get<std::string>();
+        if (provider == AiProvider::Gemini)
         {
-            std::string m = parse_json_string_at(response_json, val);
-            if (provider == AiProvider::Gemini)
-            {
-                if (m.rfind("models/", 0) == 0)
-                    m = m.substr(7);
-                if (m.find("gemini") == std::string::npos)
-                    m.clear();
-            }
-            if (!m.empty() && std::find(models.begin(), models.end(), m) == models.end())
-                models.push_back(std::move(m));
+            if (m.rfind("models/", 0) == 0)
+                m = m.substr(7);
+            if (m.find("gemini") == std::string::npos)
+                m.clear();
         }
-        pos += key.size();
+        if (!m.empty() && std::find(models.begin(), models.end(), m) == models.end())
+            models.push_back(std::move(m));
     }
     return models;
 }

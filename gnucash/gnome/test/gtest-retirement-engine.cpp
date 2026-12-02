@@ -829,4 +829,27 @@ TEST(RetirementEngine, AiSummaryRequestResponseAndWhatIfParser)
         std::string html = export_report_html(in, res, &stress, &hist);
         EXPECT_NE(html.find("Historical Market Backtests"), std::string::npos);
     }
+TEST(RetirementEngine, JsonEdgeCasesThoughtSkippingAndUnicode)
+{
+    // Gemini 2.5 thinking part should be skipped in both full response and streaming
+    std::string think_resp =
+        R"({"candidates":[{"content":{"parts":[)"
+        R"({"thought":true,"text":"internal chain of thought with } brace"},)"
+        R"({"text":"Final answer \uD83D\uDE80"}]}}]})";
+    std::string out = extract_ai_response_text(AiProvider::Gemini, think_resp);
+    EXPECT_EQ(out, "Final answer \xF0\x9F\x9A\x80");
 
+    std::string stream_thought =
+        R"(data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"secret"}]}}]})";
+    EXPECT_EQ(extract_ai_stream_line(AiProvider::Gemini, stream_thought), "");
+
+    std::string stream_answer =
+        R"(data: {"candidates":[{"content":{"parts":[{"text":"visible"}]}}]})";
+    EXPECT_EQ(extract_ai_stream_line(AiProvider::Gemini, stream_answer), "visible");
+
+    // Malformed JSON should fail gracefully without throwing
+    EXPECT_EQ(extract_ai_stream_line(AiProvider::Ollama, "{not valid json"), "");
+    PlanInput in;
+    std::vector<std::string> changes;
+    EXPECT_FALSE(parse_ai_whatif_json("```json\n{bad json\n```", in, changes));
+}
