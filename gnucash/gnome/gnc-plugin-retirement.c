@@ -29,6 +29,8 @@
 #include "gnc-plugin-page-dashboard.h"
 #include "gnc-plugin-page-estate.h"
 #include "gnc-plugin-page-smart-rules.h"
+#include "gnc-plugin-page-investment.h"
+#include "gnc-plugin-page-flex-budget.h"
 
 
 #include "gnc-main-window.h"
@@ -53,6 +55,12 @@ static void gnc_plugin_retirement_cmd_open_smart_rules (GSimpleAction *simple,
 static void gnc_plugin_retirement_cmd_open_dashboard (GSimpleAction *simple,
                                                       GVariant *parameter,
                                                       gpointer user_data);
+static void gnc_plugin_retirement_cmd_open_investment (GSimpleAction *simple,
+                                                       GVariant *parameter,
+                                                       gpointer user_data);
+static void gnc_plugin_retirement_cmd_open_flex_budget (GSimpleAction *simple,
+                                                        GVariant *parameter,
+                                                        gpointer user_data);
 
 
 static GActionEntry gnc_plugin_actions [] =
@@ -61,6 +69,8 @@ static GActionEntry gnc_plugin_actions [] =
     { "ToolsRetirementPlannerAction", gnc_plugin_retirement_cmd_open, NULL, NULL, NULL },
     { "ToolsEstatePlannerAction", gnc_plugin_retirement_cmd_open_estate, NULL, NULL, NULL },
     { "ToolsSmartRulesAction", gnc_plugin_retirement_cmd_open_smart_rules, NULL, NULL, NULL },
+    { "ToolsInvestmentDashboardAction", gnc_plugin_retirement_cmd_open_investment, NULL, NULL, NULL },
+    { "ToolsFlexBudgetAction", gnc_plugin_retirement_cmd_open_flex_budget, NULL, NULL, NULL },
 
 
 };
@@ -89,6 +99,8 @@ gnc_plugin_retirement_new (void)
     GNC_TYPE_PLUGIN_PAGE_RETIREMENT;
     GNC_TYPE_PLUGIN_PAGE_ESTATE;
     GNC_TYPE_PLUGIN_PAGE_SMART_RULES;
+    GNC_TYPE_PLUGIN_PAGE_INVESTMENT;
+    GNC_TYPE_PLUGIN_PAGE_FLEX_BUDGET;
 
 
 
@@ -178,5 +190,33 @@ gnc_plugin_retirement_cmd_open_smart_rules (GSimpleAction *simple,
     g_return_if_fail (data != NULL);
 
     page = gnc_plugin_page_smart_rules_new ();
+    gnc_main_window_open_page (data->window, page);
+}
+
+static void
+gnc_plugin_retirement_cmd_open_investment (GSimpleAction *simple,
+                                           GVariant *parameter,
+                                           gpointer user_data)
+{
+    GncMainWindowActionData *data = user_data;
+    GncPluginPage *page;
+
+    g_return_if_fail (data != NULL);
+
+    page = gnc_plugin_page_investment_new ();
+    gnc_main_window_open_page (data->window, page);
+}
+
+static void
+gnc_plugin_retirement_cmd_open_flex_budget (GSimpleAction *simple,
+                                            GVariant *parameter,
+                                            gpointer user_data)
+{
+    GncMainWindowActionData *data = user_data;
+    GncPluginPage *page;
+
+    g_return_if_fail (data != NULL);
+
+    page = gnc_plugin_page_flex_budget_new ();
     gnc_main_window_open_page (data->window, page);
 }

@@ -92,6 +92,8 @@ gnucash/gnome/dialog-tax-info.c
 gnucash/gnome/dialog-vendor.c
 gnucash/gnome/gnc-budget-view.c
 gnucash/gnome/gnc-dashboard-engine.cpp
+gnucash/gnome/gnc-flex-budget-engine.cpp
+gnucash/gnome/gnc-investment-engine.cpp
 gnucash/gnome/gnc-owl-ai-client.cpp
 gnucash/gnome/gnc-plugin-account-tree.c
 gnucash/gnome/gnc-plugin-basic-commands.c
@@ -101,6 +103,8 @@ gnucash/gnome/gnc-plugin-page-account-tree.cpp
 gnucash/gnome/gnc-plugin-page-budget.cpp
 gnucash/gnome/gnc-plugin-page-dashboard.cpp
 gnucash/gnome/gnc-plugin-page-estate.cpp
+gnucash/gnome/gnc-plugin-page-flex-budget.cpp
+gnucash/gnome/gnc-plugin-page-investment.cpp
 gnucash/gnome/gnc-plugin-page-invoice.cpp
 gnucash/gnome/gnc-plugin-page-owner-tree.cpp
 gnucash/gnome/gnc-plugin-page-register.cpp

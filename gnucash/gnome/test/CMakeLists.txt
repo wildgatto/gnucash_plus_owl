@@ -103,6 +103,8 @@ gnc_add_test (test-smart-rules-engine
 
 set (test_dashboard_engine_SOURCES
     gtest-dashboard-engine.cpp
+  gtest-investment-engine.cpp
+  gtest-flex-budget-engine.cpp
     ${CMAKE_SOURCE_DIR}/gnucash/gnome/gnc-dashboard-engine.cpp
 )
 
@@ -121,6 +123,47 @@ gnc_add_test (test-dashboard-engine
     test_dashboard_engine_LIBS
 )
 
+set (test_investment_engine_SOURCES
+    gtest-investment-engine.cpp
+  gtest-flex-budget-engine.cpp
+    ${CMAKE_SOURCE_DIR}/gnucash/gnome/gnc-investment-engine.cpp
+)
+
+set (test_investment_engine_INCLUDE_DIRS
+    ${CMAKE_SOURCE_DIR}/gnucash/gnome
+)
+
+set (test_investment_engine_LIBS
+    gtest
+    gtest_main
+)
+
+gnc_add_test (test-investment-engine
+    "${test_investment_engine_SOURCES}"
+    test_investment_engine_INCLUDE_DIRS
+    test_investment_engine_LIBS
+)
+
+set (test_flex_budget_engine_SOURCES
+    gtest-flex-budget-engine.cpp
+    ${CMAKE_SOURCE_DIR}/gnucash/gnome/gnc-flex-budget-engine.cpp
+)
+
+set (test_flex_budget_engine_INCLUDE_DIRS
+    ${CMAKE_SOURCE_DIR}/gnucash/gnome
+)
+
+set (test_flex_budget_engine_LIBS
+    gtest
+    gtest_main
+)
+
+gnc_add_test (test-flex-budget-engine
+    "${test_flex_budget_engine_SOURCES}"
+    test_flex_budget_engine_INCLUDE_DIRS
+    test_flex_budget_engine_LIBS
+)
+
 
 set_dist_list(test_gnome_DIST
   CMakeLists.txt
@@ -132,5 +175,7 @@ set_dist_list(test_gnome_DIST
   gtest-smart-rules-engine.cpp
 
   gtest-dashboard-engine.cpp
+  gtest-investment-engine.cpp
+  gtest-flex-budget-engine.cpp
 
 )

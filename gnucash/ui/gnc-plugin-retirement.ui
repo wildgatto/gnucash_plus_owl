@@ -21,5 +21,15 @@
       <attribute name="action">gnc-plugin-retirement-actions.ToolsSmartRulesAction</attribute>
       <attribute name="tooltip" translatable="yes">Manage Smart Rules and optional local Ollama QFX categorization</attribute>
     </item>
+    <item>
+      <attribute name="label" translatable="yes">_Investments, Fees &amp; Tax-Lots…</attribute>
+      <attribute name="action">gnc-plugin-retirement-actions.ToolsInvestmentDashboardAction</attribute>
+      <attribute name="tooltip" translatable="yes">Analyze asset allocation drift, fund expense/fee drag, and tax-loss harvesting lots</attribute>
+    </item>
+    <item>
+      <attribute name="label" translatable="yes">Flex &amp; _Rollover Budgeting…</attribute>
+      <attribute name="action">gnc-plugin-retirement-actions.ToolsFlexBudgetAction</attribute>
+      <attribute name="tooltip" translatable="yes">Track Fixed bills, unified Flex spending pool, and Rollover sinking funds</attribute>
+    </item>
   </menu>
 </interface>
