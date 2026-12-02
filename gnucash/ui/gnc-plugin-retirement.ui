@@ -16,5 +16,10 @@
       <attribute name="action">gnc-plugin-retirement-actions.ToolsEstatePlannerAction</attribute>
       <attribute name="tooltip" translatable="yes">Track Florida estate documents, beneficiary audits, tax continuity rules, and ICE records</attribute>
     </item>
+    <item>
+      <attribute name="label" translatable="yes">Smart _Rules &amp; Local AI Categorizer</attribute>
+      <attribute name="action">gnc-plugin-retirement-actions.ToolsSmartRulesAction</attribute>
+      <attribute name="tooltip" translatable="yes">Manage Smart Rules and optional local Ollama QFX categorization</attribute>
+    </item>
   </menu>
 </interface>

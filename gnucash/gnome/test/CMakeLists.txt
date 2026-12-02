@@ -80,6 +80,27 @@ gnc_add_test (test-retirement-engine
     test_retirement_engine_LIBS
 )
 
+set (test_smart_rules_engine_SOURCES
+    gtest-smart-rules-engine.cpp
+    ${CMAKE_SOURCE_DIR}/gnucash/gnome/gnc-smart-rules-engine.cpp
+)
+
+set (test_smart_rules_engine_INCLUDE_DIRS
+    ${CMAKE_SOURCE_DIR}/gnucash/gnome
+)
+
+set (test_smart_rules_engine_LIBS
+    gtest
+    gtest_main
+)
+
+gnc_add_test (test-smart-rules-engine
+    "${test_smart_rules_engine_SOURCES}"
+    test_smart_rules_engine_INCLUDE_DIRS
+    test_smart_rules_engine_LIBS
+)
+
+
 set (test_dashboard_engine_SOURCES
     gtest-dashboard-engine.cpp
     ${CMAKE_SOURCE_DIR}/gnucash/gnome/gnc-dashboard-engine.cpp
@@ -108,6 +129,8 @@ set_dist_list(test_gnome_DIST
   ${test_gnome_SOURCES}
   ${test_assistant-stock-transaction_SOURCES}
   gtest-retirement-engine.cpp
+  gtest-smart-rules-engine.cpp
+
   gtest-dashboard-engine.cpp
 
 )

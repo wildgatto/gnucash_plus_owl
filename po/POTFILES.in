@@ -108,11 +108,13 @@ gnucash/gnome/gnc-plugin-page-register-filter.cpp
 gnucash/gnome/gnc-plugin-page-register-sort.cpp
 gnucash/gnome/gnc-plugin-page-report.cpp
 gnucash/gnome/gnc-plugin-page-retirement.cpp
+gnucash/gnome/gnc-plugin-page-smart-rules.cpp
 gnucash/gnome/gnc-plugin-page-sx-list.cpp
 gnucash/gnome/gnc-plugin-register.c
 gnucash/gnome/gnc-plugin-report-system.c
 gnucash/gnome/gnc-plugin-retirement.c
 gnucash/gnome/gnc-retirement-engine.cpp
+gnucash/gnome/gnc-smart-rules-engine.cpp
 gnucash/gnome/gnc-split-reg.c
 gnucash/gnome/gnucash.appdata.xml.in.in
 gnucash/gnome/gnucash.desktop.in.in

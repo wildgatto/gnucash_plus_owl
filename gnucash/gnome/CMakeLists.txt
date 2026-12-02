@@ -54,11 +54,15 @@ set (gnc_gnome_noinst_HEADERS
   gnc-plugin-page-retirement.h
   gnc-plugin-page-dashboard.h
   gnc-plugin-page-estate.h
+  gnc-plugin-page-smart-rules.h
+
 
   gnc-plugin-page-sx-list.h
   gnc-owl-ai-client.hpp
   gnc-dashboard-engine.hpp
   gnc-retirement-engine.hpp
+  gnc-smart-rules-engine.hpp
+
 
 
   gnc-split-reg.h
@@ -132,10 +136,14 @@ set (gnc_gnome_SOURCES
   gnc-plugin-page-retirement.cpp
   gnc-plugin-page-dashboard.cpp
   gnc-plugin-page-estate.cpp
+  gnc-plugin-page-smart-rules.cpp
+
 
   gnc-owl-ai-client.cpp
   gnc-dashboard-engine.cpp
   gnc-retirement-engine.cpp
+  gnc-smart-rules-engine.cpp
+
 
 
   gnc-plugin-page-report.cpp

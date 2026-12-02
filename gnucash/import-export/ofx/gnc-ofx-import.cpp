@@ -50,6 +50,8 @@
 #include "gnc-prefs.h"
 #include "gnc-ui.h"
 #include "gnc-window.h"
+#include "gnc-plugin-page-smart-rules.h"
+
 #include "gnc-component-manager.h"
 #include "dialog-account.h"
 #include "dialog-utils.h"
@@ -601,6 +603,37 @@ process_bank_transaction(Transaction *transaction, Account *import_account,
     {
         xaccSplitSetOnlineID(split, sanitize_string (data->fi_id));
     }
+
+    /* Tier 1 Smart Rules: clean payee/memo and optionally balance to target account */
+    {
+        gchar *clean_payee = NULL;
+        gchar *memo_ov = NULL;
+        const gchar *raw_desc = xaccTransGetDescription (transaction);
+        const gchar *raw_memo = xaccSplitGetMemo (split);
+        gchar *target_acct_name = gnc_smart_rules_apply_to_import (
+            raw_desc, raw_memo, fabs (amount), &clean_payee, &memo_ov);
+        if (clean_payee && *clean_payee)
+            xaccTransSetDescription (transaction, clean_payee);
+        if (memo_ov && *memo_ov)
+            xaccSplitSetMemo (split, memo_ov);
+        if (target_acct_name && *target_acct_name)
+        {
+            Account *dest = gnc_account_lookup_by_full_name (
+                gnc_book_get_root_account (book), target_acct_name);
+            if (dest && dest != import_account)
+            {
+                Split *counter = xaccMallocSplit (book);
+                xaccTransAppendSplit (transaction, counter);
+                xaccAccountInsertSplit (dest, counter);
+                xaccSplitSetBaseValue (counter, gnc_numeric_neg (gnc_amount),
+                                       xaccTransGetCurrency (transaction));
+            }
+        }
+        g_free (clean_payee);
+        g_free (memo_ov);
+        g_free (target_acct_name);
+    }
+
 }
 
 typedef struct

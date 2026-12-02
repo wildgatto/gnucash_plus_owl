@@ -28,6 +28,8 @@
 #include "gnc-plugin-page-retirement.h"
 #include "gnc-plugin-page-dashboard.h"
 #include "gnc-plugin-page-estate.h"
+#include "gnc-plugin-page-smart-rules.h"
+
 
 #include "gnc-main-window.h"
 #include "gnc-ui.h"
@@ -44,6 +46,10 @@ static void gnc_plugin_retirement_cmd_open (GSimpleAction *simple,
 static void gnc_plugin_retirement_cmd_open_estate (GSimpleAction *simple,
                                                    GVariant *parameter,
                                                    gpointer user_data);
+static void gnc_plugin_retirement_cmd_open_smart_rules (GSimpleAction *simple,
+                                                        GVariant *parameter,
+                                                        gpointer user_data);
+
 static void gnc_plugin_retirement_cmd_open_dashboard (GSimpleAction *simple,
                                                       GVariant *parameter,
                                                       gpointer user_data);
@@ -54,6 +60,8 @@ static GActionEntry gnc_plugin_actions [] =
     { "ToolsDashboardAction", gnc_plugin_retirement_cmd_open_dashboard, NULL, NULL, NULL },
     { "ToolsRetirementPlannerAction", gnc_plugin_retirement_cmd_open, NULL, NULL, NULL },
     { "ToolsEstatePlannerAction", gnc_plugin_retirement_cmd_open_estate, NULL, NULL, NULL },
+    { "ToolsSmartRulesAction", gnc_plugin_retirement_cmd_open_smart_rules, NULL, NULL, NULL },
+
 
 };
 static guint gnc_plugin_n_actions = G_N_ELEMENTS(gnc_plugin_actions);
@@ -80,6 +88,8 @@ gnc_plugin_retirement_new (void)
     GNC_TYPE_PLUGIN_PAGE_DASHBOARD;
     GNC_TYPE_PLUGIN_PAGE_RETIREMENT;
     GNC_TYPE_PLUGIN_PAGE_ESTATE;
+    GNC_TYPE_PLUGIN_PAGE_SMART_RULES;
+
 
 
     plugin = g_object_new (GNC_TYPE_PLUGIN_RETIREMENT, NULL);
@@ -154,5 +164,19 @@ gnc_plugin_retirement_cmd_open_dashboard (GSimpleAction *simple,
     g_return_if_fail (data != NULL);
 
     page = gnc_plugin_page_dashboard_new ();
+    gnc_main_window_open_page (data->window, page);
+}
+
+static void
+gnc_plugin_retirement_cmd_open_smart_rules (GSimpleAction *simple,
+                                            GVariant *parameter,
+                                            gpointer user_data)
+{
+    GncMainWindowActionData *data = user_data;
+    GncPluginPage *page;
+
+    g_return_if_fail (data != NULL);
+
+    page = gnc_plugin_page_smart_rules_new ();
     gnc_main_window_open_page (data->window, page);
 }
