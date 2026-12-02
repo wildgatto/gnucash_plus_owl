@@ -1,9 +1,10 @@
 # Application State & Recent Changes
 
 ## Active Focus
-- GnuCash source compilation and `gnucash_plus_owl` extensions (Phase 1, Phase 2, and Phase 3 Investment & Flex Budget features complete; Windows Jenkins CI sync skipped).
+- GnuCash source compilation and `gnucash_plus_owl` extensions (Phase 1, Phase 2, and Phase 3 Investment, Flex Budget & What-If Forecast features complete; Windows Jenkins CI sync skipped).
 
 ## Recent Changes (Newest First)
+- 2026-12-02: Implemented Net Worth & Cashflow Forecasting ("What-If" Scenario Sandbox) (`gnc-forecast-engine.{hpp,cpp}`, `gnc-plugin-page-forecast.{h,cpp}`, `gtest-forecast-engine.cpp`) and wired into Tools menu.
 - 2026-12-02: Implemented Phase 3 Flex & Rollover Budgeting (`gnc-flex-budget-engine.{hpp,cpp}`, `gnc-plugin-page-flex-budget.{h,cpp}`, `gtest-flex-budget-engine.cpp`) and wired into Tools menu.
 - 2026-12-02: Implemented Phase 3 Investment Allocation, Fee Drag & Tax-Lot Dashboard (`gnc-investment-engine.{hpp,cpp}`, `gnc-plugin-page-investment.{h,cpp}`, `gtest-investment-engine.cpp`) and wired into Tools menu.
 - 2026-12-02: Added Help (F1) buttons, tabbed help dialogs, and F1 hooks to Home Dashboard and Smart Rules pages; deduplicated `gnc-plugin-retirement.ui` Tools menu entries.
