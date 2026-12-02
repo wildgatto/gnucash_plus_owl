@@ -831,9 +831,7 @@ on_ollama_batch_done(GObject* source, GAsyncResult* res, gpointer user_data)
             {
                 std::string snip = body.substr(0, std::min<size_t>(body.size(), 180));
                 for (char& ch : snip)
-                    if (ch == '
-    ' || ch == '
-    ') ch = ' ';
+                    if (ch == '\n' || ch == '\r') ch = ' ';
                 std::string msg = "Local Ollama returned 0 usable suggestions. Raw preview: " + snip;
                 gtk_label_set_text(priv->lbl_ai_banner, msg.c_str());
             }
