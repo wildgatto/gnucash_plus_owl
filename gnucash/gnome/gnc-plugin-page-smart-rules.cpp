@@ -893,6 +893,101 @@ G_DEFINE_TYPE_WITH_PRIVATE(GncPluginPageSmartRules, gnc_plugin_page_smart_rules,
     ((GncPluginPageSmartRulesPrivate*)gnc_plugin_page_smart_rules_get_instance_private((GncPluginPageSmartRules*)(o)))
 
 static void
+show_smart_rules_help_dialog(GtkWindow* parent)
+{
+    GtkWidget* dlg = gtk_dialog_new_with_buttons(
+        _("Smart Rules & Local AI Categorizer — Help"), parent,
+        static_cast<GtkDialogFlags>(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT),
+        _("_Close"), GTK_RESPONSE_CLOSE, nullptr);
+    gtk_window_set_default_size(GTK_WINDOW(dlg), 800, 560);
+
+    GtkWidget* content = gtk_dialog_get_content_area(GTK_DIALOG(dlg));
+    GtkWidget* nb = gtk_notebook_new();
+    gtk_container_set_border_width(GTK_CONTAINER(nb), 8);
+    gtk_box_pack_start(GTK_BOX(content), nb, TRUE, TRUE, 0);
+
+    auto add_help_tab = [&](const char* tab_title, const char* body_text) {
+        GtkWidget* tv = gtk_text_view_new();
+        gtk_text_view_set_editable(GTK_TEXT_VIEW(tv), FALSE);
+        gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(tv), FALSE);
+        gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(tv), GTK_WRAP_WORD_CHAR);
+        gtk_text_view_set_left_margin(GTK_TEXT_VIEW(tv), 12);
+        gtk_text_view_set_right_margin(GTK_TEXT_VIEW(tv), 12);
+        gtk_text_view_set_top_margin(GTK_TEXT_VIEW(tv), 10);
+        gtk_text_view_set_bottom_margin(GTK_TEXT_VIEW(tv), 10);
+
+        GtkTextBuffer* buf = gtk_text_buffer_new(nullptr);
+        gtk_text_buffer_set_text(buf, body_text, -1);
+        gtk_text_view_set_buffer(GTK_TEXT_VIEW(tv), buf);
+        g_object_unref(buf);
+
+        GtkWidget* scroll = gtk_scrolled_window_new(nullptr, nullptr);
+        gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+                                       GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+        gtk_container_add(GTK_CONTAINER(scroll), tv);
+        gtk_notebook_append_page(GTK_NOTEBOOK(nb), scroll, gtk_label_new(tab_title));
+    };
+
+    add_help_tab(_("Smart Rules Manager"),
+        "SMART RULES ENGINE (TIER 1 — AUTOMATIC ON QFX/OFX IMPORT)\n"
+        "============================================================\n\n"
+        "HOW SMART RULES WORK\n"
+        "  • Enabled rules run automatically during every OFX/QFX bank import,\n"
+        "    evaluated in ascending Priority order (lower number = higher priority).\n"
+        "  • Match Modes: Choose case-insensitive 'Contains' (e.g. publix) or\n"
+        "    ECMAScript 'Regex' (e.g. amzn|amazon or sam'?s\\s*club).\n"
+        "  • Amount Bounds: Optional Min $ and Max $ let you route the same\n"
+        "    merchant differently by price (e.g. Amazon $14–$16 -> Subscriptions\n"
+        "    vs. larger Amazon orders -> Shopping).\n"
+        "  • Actions: Automatically rewrite cryptic bank descriptions into a\n"
+        "    Clean Payee, apply a Memo Override, and assign a Target Account.\n\n"
+        "TESTING & STORAGE\n"
+        "  • Use the Live Tester bar at the bottom to test any raw bank string\n"
+        "    and amount against your active rules before importing.\n"
+        "  • Rules are saved locally with 0600 permissions in:\n"
+        "    ~/.local/share/gnucash/smart-rules.json\n"
+        "  • Press F1 anytime while on this tab to reopen this Help window.\n");
+
+    add_help_tab(_("Local Ollama & 4-Tier Fallback"),
+        "OPTIONAL LOCAL OLLAMA CATEGORIZER (4-TIER WATERFALL)\n"
+        "============================================================\n\n"
+        "4-TIER WATERFALL\n"
+        "  1. Tier 1 — Smart Rules (instant, 100% offline)\n"
+        "  2. Tier 2 — GnuCash Bayesian Matcher (instant, 100% offline)\n"
+        "  3. Tier 3 — Local Ollama Batch Pass (optional, private LAN)\n"
+        "  4. Tier 4 — Silent Graceful Fallback: If Ollama is stopped, offline,\n"
+        "     or times out, no blocking errors appear—unmatched rows stay ready\n"
+        "     for manual assignment.\n\n"
+        "RECOMMENDED LOCAL MODELS & PRIVACY\n"
+        "  • Recommended: qwen3:8b (best 8 GB VRAM balance) or gemma4:e2b /\n"
+        "    llama3.2:3b (fastest on CPU). Avoid reasoning models like deepseek-r1.\n"
+        "  • Uses Ollama Structured Outputs (`format` JSON schema, temperature 0)\n"
+        "    and strictly filters out any account not present in your GnuCash book.\n"
+        "  • Click 'Promote Row to Smart Rule' on any categorized row to turn it\n"
+        "    into a permanent Tier-1 rule so future imports work without AI.\n");
+
+    gtk_widget_show_all(dlg);
+    gtk_dialog_run(GTK_DIALOG(dlg));
+    gtk_widget_destroy(dlg);
+}
+
+static void
+on_smart_rules_help_clicked(GtkButton*, gpointer user_data)
+{
+    auto* priv = static_cast<GncPluginPageSmartRulesPrivate*>(user_data);
+    GtkWidget* top = (priv && priv->root_widget) ? gtk_widget_get_toplevel(priv->root_widget) : nullptr;
+    show_smart_rules_help_dialog(GTK_IS_WINDOW(top) ? GTK_WINDOW(top) : nullptr);
+}
+
+static void
+on_smart_rules_f1_help(GncPluginPage* page)
+{
+    auto* priv = GNC_PLUGIN_PAGE_SMART_RULES_GET_PRIVATE(GNC_PLUGIN_PAGE_SMART_RULES(page));
+    GtkWidget* top = (priv && priv->root_widget) ? gtk_widget_get_toplevel(priv->root_widget) : nullptr;
+    show_smart_rules_help_dialog(GTK_IS_WINDOW(top) ? GTK_WINDOW(top) : nullptr);
+}
+
+static void
 gnc_plugin_page_smart_rules_class_init(GncPluginPageSmartRulesClass* klass)
 {
     GObjectClass* object_class = G_OBJECT_CLASS(klass);
@@ -946,9 +1041,14 @@ gnc_plugin_page_smart_rules_create_widget(GncPluginPage* plugin_page)
     gtk_label_set_markup(GTK_LABEL(title), _("<b>Smart Rules Engine &amp; Local AI Categorizer</b>"));
     gtk_box_pack_start(GTK_BOX(hbar), title, FALSE, FALSE, 4);
 
+    GtkWidget* btn_help = gtk_button_new_with_label(_("Help (F1)"));
+    g_signal_connect(btn_help, "clicked", G_CALLBACK(on_smart_rules_help_clicked), priv);
+    gtk_box_pack_end(GTK_BOX(hbar), btn_help, FALSE, FALSE, 0);
+
     priv->lbl_status = GTK_LABEL(gtk_label_new(_("Tier 1 Smart Rules run automatically on every QFX/OFX import.")));
     gtk_label_set_xalign(priv->lbl_status, 1.0f);
     gtk_box_pack_end(GTK_BOX(hbar), GTK_WIDGET(priv->lbl_status), TRUE, TRUE, 4);
+
     gtk_box_pack_start(GTK_BOX(root), hbar, FALSE, FALSE, 0);
 
     GtkWidget* nb = gtk_notebook_new();
@@ -1168,7 +1268,10 @@ gnc_plugin_page_smart_rules_create_widget(GncPluginPage* plugin_page)
     load_ai_prefs(priv);
     refresh_rules_store(priv);
 
+    g_object_set_data(G_OBJECT(plugin_page), "gnc-page-help-fn",
+                      reinterpret_cast<gpointer>(on_smart_rules_f1_help));
     gtk_widget_show_all(root);
+
     return root;
 }
 

@@ -892,6 +892,106 @@ G_DEFINE_TYPE_WITH_PRIVATE(GncPluginPageDashboard, gnc_plugin_page_dashboard, GN
     ((GncPluginPageDashboardPrivate*)gnc_plugin_page_dashboard_get_instance_private((GncPluginPageDashboard*)(o)))
 
 static void
+show_dashboard_help_dialog(GtkWindow* parent)
+{
+    GtkWidget* dlg = gtk_dialog_new_with_buttons(
+        _("Home Dashboard & Bill Radar — Help"), parent,
+        static_cast<GtkDialogFlags>(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT),
+        _("_Close"), GTK_RESPONSE_CLOSE, nullptr);
+    gtk_window_set_default_size(GTK_WINDOW(dlg), 800, 560);
+
+    GtkWidget* content = gtk_dialog_get_content_area(GTK_DIALOG(dlg));
+    GtkWidget* nb = gtk_notebook_new();
+    gtk_container_set_border_width(GTK_CONTAINER(nb), 8);
+    gtk_box_pack_start(GTK_BOX(content), nb, TRUE, TRUE, 0);
+
+    auto add_help_tab = [&](const char* tab_title, const char* body_text) {
+        GtkWidget* tv = gtk_text_view_new();
+        gtk_text_view_set_editable(GTK_TEXT_VIEW(tv), FALSE);
+        gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(tv), FALSE);
+        gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(tv), GTK_WRAP_WORD_CHAR);
+        gtk_text_view_set_left_margin(GTK_TEXT_VIEW(tv), 12);
+        gtk_text_view_set_right_margin(GTK_TEXT_VIEW(tv), 12);
+        gtk_text_view_set_top_margin(GTK_TEXT_VIEW(tv), 10);
+        gtk_text_view_set_bottom_margin(GTK_TEXT_VIEW(tv), 10);
+
+        GtkTextBuffer* buf = gtk_text_buffer_new(nullptr);
+        gtk_text_buffer_set_text(buf, body_text, -1);
+        gtk_text_view_set_buffer(GTK_TEXT_VIEW(tv), buf);
+        g_object_unref(buf);
+
+        GtkWidget* scroll = gtk_scrolled_window_new(nullptr, nullptr);
+        gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+                                       GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+        gtk_container_add(GTK_CONTAINER(scroll), tv);
+        gtk_notebook_append_page(GTK_NOTEBOOK(nb), scroll, gtk_label_new(tab_title));
+    };
+
+    add_help_tab(_("Overview & Sankey"),
+        "HOME DASHBOARD & CASHFLOW SANKEY — GUIDE\n"
+        "============================================================\n\n"
+        "TOP KPI CARDS\n"
+        "  • Net Worth: Total Assets minus Liabilities with your trailing 12-month\n"
+        "    change.\n"
+        "  • Safe-to-Spend (30d): Liquid checking balance minus detected recurring\n"
+        "    bills due within the next 30 days.\n"
+        "  • Period Net Cashflow: Total Income minus Taxes and Expenses for the\n"
+        "    selected Cashflow Period, plus your net savings rate.\n"
+        "  • Owl Retirement & Estate Readiness: Live summaries pulled from your\n"
+        "    saved Owl Retirement Planner and Estate Continuity Tracker.\n\n"
+        "OVERVIEW & CASHFLOW SANKEY TAB\n"
+        "  • Cashflow Period Selector: Switch between Last 30 Days, Last 90 Days,\n"
+        "    Last 12 Months, or Year-to-Date.\n"
+        "  • Cashflow Sankey: Traces Total Income into Taxes, your top 6 Expense\n"
+        "    categories (plus Other Expenses), and Net Savings (or Deficit).\n"
+        "  • 12-Month Net Worth Trend: Tracks month-end net worth over the past\n"
+        "    12 months from your live GnuCash ledger.\n"
+        "  • Month-over-Month Spending Variance: Compares current-month category\n"
+        "    spending against last month and your trailing 3-month average.\n"
+        "  • Press F1 anytime while on this tab to reopen this Help window.\n");
+
+    add_help_tab(_("Bill Radar & Safe-to-Spend"),
+        "SUBSCRIPTION RADAR & 90-DAY SAFE-TO-SPEND CALENDAR\n"
+        "============================================================\n\n"
+        "SUBSCRIPTION & BILL RADAR TAB\n"
+        "  • Automatically scans the last 18 months of expense splits, normalizes\n"
+        "    raw bank strings (stripping POS/DEBIT/ACH prefixes and store IDs),\n"
+        "    and detects Weekly, Bi-Weekly, Monthly, Quarterly, and Annual bills.\n"
+        "  • Irregular store visits (high amount variance or inconsistent dates)\n"
+        "    and cancelled subscriptions are filtered out automatically.\n"
+        "  • Price Hike Alerts: Any recurring bill whose latest charge increased\n"
+        "    by at least 3% and $1.00 over the previous cycle is flagged in red\n"
+        "    and sorted to the top of the table.\n\n"
+        "SAFE-TO-SPEND CALENDAR (90D) TAB\n"
+        "  • Projects your liquid checking balance forward 90 days against every\n"
+        "    upcoming detected recurring bill.\n"
+        "  • Shows 30-day, 60-day, and 90-day Safe-to-Spend headroom so you can\n"
+        "    spot cashflow dips before bills hit.\n"
+        "  • Click 'Refresh from Book' after importing new QFX transactions to\n"
+        "    recompute all charts and tables.\n");
+
+    gtk_widget_show_all(dlg);
+    gtk_dialog_run(GTK_DIALOG(dlg));
+    gtk_widget_destroy(dlg);
+}
+
+static void
+on_dashboard_help_clicked(GtkButton*, gpointer user_data)
+{
+    auto* priv = static_cast<GncPluginPageDashboardPrivate*>(user_data);
+    GtkWidget* top = (priv && priv->root_widget) ? gtk_widget_get_toplevel(priv->root_widget) : nullptr;
+    show_dashboard_help_dialog(GTK_IS_WINDOW(top) ? GTK_WINDOW(top) : nullptr);
+}
+
+static void
+on_dashboard_f1_help(GncPluginPage* page)
+{
+    auto* priv = GNC_PLUGIN_PAGE_DASHBOARD_GET_PRIVATE(GNC_PLUGIN_PAGE_DASHBOARD(page));
+    GtkWidget* top = (priv && priv->root_widget) ? gtk_widget_get_toplevel(priv->root_widget) : nullptr;
+    show_dashboard_help_dialog(GTK_IS_WINDOW(top) ? GTK_WINDOW(top) : nullptr);
+}
+
+static void
 gnc_plugin_page_dashboard_class_init(GncPluginPageDashboardClass* klass)
 {
     GObjectClass* object_class = G_OBJECT_CLASS(klass);
@@ -955,10 +1055,15 @@ gnc_plugin_page_dashboard_create_widget(GncPluginPage* plugin_page)
     g_signal_connect(priv->combo_period, "changed", G_CALLBACK(on_refresh_dashboard), priv);
     gtk_box_pack_start(GTK_BOX(tbar), GTK_WIDGET(priv->combo_period), FALSE, FALSE, 0);
 
+    GtkWidget* btn_help = gtk_button_new_with_label(_("Help (F1)"));
+    g_signal_connect(btn_help, "clicked", G_CALLBACK(on_dashboard_help_clicked), priv);
+    gtk_box_pack_end(GTK_BOX(tbar), btn_help, FALSE, FALSE, 0);
+
     GtkWidget* btn_refresh = gtk_button_new_with_label(_("Refresh from Book"));
     gtk_style_context_add_class(gtk_widget_get_style_context(btn_refresh), "suggested-action");
     g_signal_connect(btn_refresh, "clicked", G_CALLBACK(on_refresh_dashboard), priv);
     gtk_box_pack_end(GTK_BOX(tbar), btn_refresh, FALSE, FALSE, 0);
+
 
     GtkWidget* btn_estate = gtk_button_new_with_label(_("Open Estate Tracker"));
     g_signal_connect(btn_estate, "clicked", G_CALLBACK(on_open_estate_clicked), priv);
@@ -1093,8 +1198,11 @@ gnc_plugin_page_dashboard_create_widget(GncPluginPage* plugin_page)
     gtk_box_pack_start(GTK_BOX(tab_cal), cal_sw, TRUE, TRUE, 0);
     gtk_notebook_append_page(GTK_NOTEBOOK(nb), tab_cal, gtk_label_new(_("Safe-to-Spend Calendar (90d)")));
 
+    g_object_set_data(G_OBJECT(plugin_page), "gnc-page-help-fn",
+                      reinterpret_cast<gpointer>(on_dashboard_f1_help));
     gtk_widget_show_all(root);
     load_book_data(priv);
+
     populate_ui_from_state(priv);
     return root;
 }
